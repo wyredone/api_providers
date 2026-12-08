@@ -15,6 +15,55 @@ DEFAULTS = {
 }
 
 
+def _object(value):
+    if not isinstance(value, dict):
+        raise AIError("Provider returned an unexpected object format.", "protocol")
+    return value
+
+
+def _array(value):
+    if not isinstance(value, list):
+        raise AIError("Provider returned an unexpected list format.", "protocol")
+    return value
+
+
+def _text(value, nullable=False):
+    if nullable and value is None:
+        return ""
+    if not isinstance(value, str):
+        raise AIError("Provider returned invalid text.", "protocol")
+    return value
+
+
+def _usage(value):
+    if value is None:
+        return {}
+    value = _object(value)
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens"):
+        if key in value and value[key] is not None:
+            count = value[key]
+            if type(count) is not int or count < 0:
+                raise AIError("Provider returned invalid token usage.", "protocol")
+    return value
+
+
+def _models(data, key, id_key, name_keys):
+    models = []
+    for item in _array(data.get(key)):
+        item = _object(item)
+        identifier = _text(item.get(id_key))
+        if not identifier.strip():
+            raise AIError("Provider returned an empty model ID.", "protocol")
+        name = next((item[k] for k in name_keys if item.get(k) is not None), identifier)
+        models.append(ModelInfo(identifier, _text(name), item))
+    return models
+
+
+def _result(data, model, provider, text, usage, reason):
+    return AIResponse(text, provider, _text(data.get("model", model)), _usage(usage),
+                      None if reason is None else _text(reason))
+
+
 class Adapter:
     def __init__(self, provider, base_url, api_key="", timeout=60, session=None):
         parsed = urlparse(base_url)
@@ -62,7 +111,7 @@ class Adapter:
             data = response.json()
             if not isinstance(data, dict):
                 raise ValueError()
-            if data.get("error"):
+            if data.get("error") or data.get("type") == "error":
                 raise AIError("Provider reported an error.", "provider")
             return data
         except ValueError as exc:
@@ -72,8 +121,7 @@ class Adapter:
 
     def list_models(self):
         data = self.decode(self.request("GET", "/models"))
-        return [ModelInfo(x["id"], x.get("name", x.get("display_name", x["id"])), x)
-                for x in data.get("data", []) if isinstance(x, dict) and x.get("id")]
+        return _models(data, "data", "id", ("name", "display_name"))
 
     def payload(self, model, messages, temperature, max_tokens, stream):
         data = {"model": model, "messages": messages, "stream": stream, "max_tokens": max_tokens}
@@ -82,9 +130,10 @@ class Adapter:
         return "/chat/completions", data
 
     def parse_response(self, data, model):
-        choice = data["choices"][0]
-        return AIResponse(choice["message"].get("content") or "", self.provider,
-                          data.get("model", model), data.get("usage", {}), choice.get("finish_reason"))
+        choice = _object(_array(data.get("choices"))[0])
+        message = _object(choice.get("message"))
+        return _result(data, model, self.provider, _text(message.get("content"), nullable=True),
+                       data.get("usage"), choice.get("finish_reason"))
 
     def generate(self, model, messages, temperature=None, max_tokens=1024):
         path, payload = self.payload(model, messages, temperature, max_tokens, False)
@@ -95,10 +144,14 @@ class Adapter:
             raise AIError("Provider returned an unexpected response format.", "protocol") from exc
 
     def stream_event(self, data):
-        choices = data.get("choices", [])
-        choice = choices[0] if choices else {}
-        return StreamEvent(choice.get("delta", {}).get("content") or "",
-                           bool(choice.get("finish_reason")), data.get("usage") or {})
+        choices = _array(data.get("choices", []))
+        choice = _object(choices[0]) if choices else {}
+        delta = _object(choice.get("delta", {}))
+        reason = choice.get("finish_reason")
+        if reason is not None:
+            _text(reason)
+        return StreamEvent(_text(delta.get("content"), nullable=True),
+                           bool(reason), _usage(data.get("usage")))
 
     def stream(self, model, messages, temperature=None, max_tokens=1024, cancel=None):
         if cancel is not None and cancel.is_set():
@@ -121,8 +174,8 @@ class Adapter:
                 if line == "[DONE]":
                     ended = True
                     break
-                data = json.loads(line)
-                if data.get("error"):
+                data = _object(json.loads(line))
+                if data.get("error") or data.get("type") == "error":
                     raise AIError("Provider reported a streaming error.", "provider")
                 event = self.stream_event(data)
                 if event.text or event.usage:
@@ -136,7 +189,7 @@ class Adapter:
             yield StreamEvent(done=True)
         except requests.RequestException as exc:
             raise AIError("Streaming connection interrupted.", "connection") from exc
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise AIError("Invalid streaming response.", "protocol") from exc
         finally:
             response.close()
@@ -153,18 +206,22 @@ class AnthropicAdapter(Adapter):
         return {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
 
     def list_models(self):
-        models, cursor = [], None
+        models, cursor, seen = [], None, set()
         while True:
             params = {"limit": 100}
             if cursor:
                 params["after_id"] = cursor
             data = self.decode(self.request("GET", "/models", params=params))
-            models.extend(ModelInfo(x["id"], x.get("display_name", x["id"]), x) for x in data.get("data", []))
-            if not data.get("has_more"):
+            models.extend(_models(data, "data", "id", ("display_name",)))
+            more = data.get("has_more", False)
+            if type(more) is not bool:
+                raise AIError("Invalid model pagination.", "protocol")
+            if not more:
                 return models
             next_cursor = data.get("last_id")
-            if not next_cursor or next_cursor == cursor:
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen:
                 raise AIError("Invalid model pagination.", "protocol")
+            seen.add(next_cursor)
             cursor = next_cursor
 
     def payload(self, model, messages, temperature, max_tokens, stream):
@@ -178,13 +235,16 @@ class AnthropicAdapter(Adapter):
         return "/messages", data
 
     def parse_response(self, data, model):
-        text = "".join(x.get("text", "") for x in data["content"] if x.get("type") == "text")
-        return AIResponse(text, self.provider, data.get("model", model), data.get("usage", {}), data.get("stop_reason"))
+        blocks = [_object(x) for x in _array(data.get("content"))]
+        text = "".join(_text(x.get("text")) for x in blocks if _text(x.get("type")) == "text")
+        return _result(data, model, self.provider, text, data.get("usage"), data.get("stop_reason"))
 
     def stream_event(self, data):
-        kind = data.get("type")
-        usage = data.get("usage", data.get("message", {}).get("usage", {}))
-        return StreamEvent(data.get("delta", {}).get("text", ""), kind == "message_stop", usage)
+        kind = _text(data.get("type"))
+        message = _object(data.get("message", {}))
+        delta = _object(data.get("delta", {}))
+        usage = _usage(data.get("usage", message.get("usage")))
+        return StreamEvent(_text(delta.get("text", "")), kind == "message_stop", usage)
 
 
 class OllamaAdapter(Adapter):
@@ -196,7 +256,7 @@ class OllamaAdapter(Adapter):
 
     def list_models(self):
         data = self.decode(self.request("GET", "/tags"))
-        return [ModelInfo(x["name"], x["name"], x) for x in data.get("models", [])]
+        return _models(data, "models", "name", ())
 
     def payload(self, model, messages, temperature, max_tokens, stream):
         options = {"num_predict": max_tokens}
@@ -206,11 +266,14 @@ class OllamaAdapter(Adapter):
 
     def parse_response(self, data, model):
         usage = {key: data[source] for key, source in (("prompt_tokens", "prompt_eval_count"), ("completion_tokens", "eval_count")) if source in data}
-        return AIResponse(data["message"].get("content", ""), self.provider, data.get("model", model), usage, data.get("done_reason"))
+        return _result(data, model, self.provider, _text(_object(data.get("message")).get("content", "")), usage, data.get("done_reason"))
 
     def stream_event(self, data):
-        usage = {key: data[source] for key, source in (("prompt_tokens", "prompt_eval_count"), ("completion_tokens", "eval_count")) if source in data} if data.get("done") else {}
-        return StreamEvent(data.get("message", {}).get("content", ""), data.get("done", False), usage)
+        done = data.get("done")
+        if type(done) is not bool:
+            raise AIError("Provider returned invalid stream completion status.", "protocol")
+        usage = {key: data[source] for key, source in (("prompt_tokens", "prompt_eval_count"), ("completion_tokens", "eval_count")) if source in data} if done else {}
+        return StreamEvent(_text(_object(data.get("message", {})).get("content", "")), done, _usage(usage))
 
 
 REGISTRY = {name: Adapter for name in DEFAULTS}
