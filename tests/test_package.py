@@ -82,6 +82,79 @@ class PackageTests(unittest.TestCase):
         self.store.import_settings(target)
         self.assertEqual(self.store.load_profile("shared")["api_key"], "secret-123")
 
+    def test_import_authenticated_endpoint_change_rejected_atomically(self):
+        self.profile()
+        original = self.path.read_bytes()
+        target = Path(self.temp.name) / "import.json"
+        for changes in ({"base_url": "https://example.invalid/v1"},
+                        {"provider": "Custom"}):
+            with self.subTest(changes=changes):
+                profile = {"provider": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "model": "new"}
+                profile.update(changes)
+                target.write_text(json.dumps({"version": 2, "profiles": {
+                    "new": {"provider": "Custom", "base_url": "https://example.invalid", "model": "x"},
+                    "shared": profile}, "apps": {"host": {"model": "changed"}}}))
+                with self.assertRaises(AIError) as context:
+                    self.store.import_settings(target)
+                self.assertEqual(context.exception.category, "credentials")
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertEqual(self.secrets.values, {"shared": "secret-123"})
+                self.session.request.assert_not_called()
+
+    def test_import_same_normalized_endpoint_preserves_key(self):
+        self.profile()
+        target = Path(self.temp.name) / "import.json"
+        self.store.export_settings(target)
+        data = json.loads(target.read_text())
+        data["profiles"]["shared"].update(base_url="https://openrouter.ai/api/v1/", model="updated")
+        target.write_text(json.dumps(data))
+        self.store.import_settings(target)
+        profile = self.store.load_profile("shared")
+        self.assertEqual(profile["api_key"], "secret-123")
+        self.assertEqual(profile["base_url"], "https://openrouter.ai/api/v1")
+        self.assertEqual(profile["model"], "updated")
+
+    def test_import_unauthenticated_endpoint_change_allowed(self):
+        self.profile(key=None)
+        target = Path(self.temp.name) / "import.json"
+        self.store.export_settings(target)
+        data = json.loads(target.read_text())
+        data["profiles"]["shared"]["base_url"] = "https://example.invalid/v1"
+        target.write_text(json.dumps(data))
+        self.store.import_settings(target)
+        self.assertEqual(self.store.load_profile("shared")["base_url"], "https://example.invalid/v1")
+        self.assertEqual(self.store.load_profile("shared")["api_key"], "")
+
+    def test_malformed_persisted_schema_preserved(self):
+        self.profile()
+        valid = json.loads(self.path.read_text())
+        malformed = [[], None, 42, "text", {**valid, "profiles": {"shared": None}},
+                     {**valid, "profiles": {"shared": {}}},
+                     {**valid, "apps": {"host": []}},
+                     {**valid, "apps": {"host": {"timeout": -1}}},
+                     {**valid, "apps": {"host": {"profile": []}}}]
+        for data in malformed:
+            with self.subTest(data=data):
+                original = json.dumps(data).encode()
+                self.path.write_bytes(original)
+                for operation in (self.store.list_profiles, lambda: self.store.set_app_preferences("host", model="x")):
+                    with self.assertRaises(AIError) as context:
+                        operation()
+                    self.assertEqual(context.exception.category, "configuration")
+                    self.assertEqual(self.path.read_bytes(), original)
+
+    def test_import_malformed_root_and_preferences_no_write(self):
+        self.profile()
+        original = self.path.read_bytes()
+        target = Path(self.temp.name) / "import.json"
+        for data in ([], None, {"version": 2, "profiles": {}, "apps": {"host": {"model": []}}}):
+            with self.subTest(data=data):
+                target.write_text(json.dumps(data))
+                with self.assertRaises(AIError) as context:
+                    self.store.import_settings(target)
+                self.assertEqual(context.exception.category, "configuration")
+                self.assertEqual(self.path.read_bytes(), original)
+
     def test_import_bad_schema_no_write(self):
         self.profile()
         original = self.path.read_text()

@@ -41,11 +41,31 @@ class SettingsStore:
             return {"version": 2, "profiles": {}, "apps": {}}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            if data.get("version") != 2 or not isinstance(data.get("profiles"), dict) or not isinstance(data.get("apps"), dict):
+            if not isinstance(data, dict) or data.get("version") != 2 or not isinstance(data.get("profiles"), dict) or not isinstance(data.get("apps"), dict):
                 raise ValueError("Invalid settings schema")
+            for name, profile in data["profiles"].items():
+                if (not name.strip() or not isinstance(profile, dict)
+                        or not all(isinstance(profile.get(k), str) for k in ("provider", "base_url", "model", "credential_ref"))
+                        or not profile["credential_ref"]
+                        or not isinstance(profile.get("has_key"), bool)):
+                    raise ValueError("Invalid profile schema")
+            for prefs in data["apps"].values():
+                self._validate_preferences(prefs)
             return data
-        except (ValueError, OSError) as exc:
+        except (ValueError, TypeError, OverflowError, OSError, AIError) as exc:
             raise AIError("Settings could not be read; existing file was preserved.", "configuration") from exc
+
+    @staticmethod
+    def _validate_preferences(prefs):
+        from .execution import RequestOptions
+        if not isinstance(prefs, dict) or not all(isinstance(prefs.get(k, ""), str) for k in ("profile", "model")):
+            raise ValueError("Invalid application preferences")
+        RequestOptions.from_preferences(prefs)
+
+    @staticmethod
+    def _require_credential_for_change(old, provider, base_url, api_key=None):
+        if old.get("has_key") and api_key is None and (old.get("provider") != provider or old.get("base_url") != base_url):
+            raise AIError("Provider or endpoint changed; enter its credential explicitly.", "credentials")
 
     def _write(self, data):
         fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".profiles-", suffix=".tmp")
@@ -70,8 +90,7 @@ class SettingsStore:
             data = self._read()
             old = data["profiles"].get(name, {})
             # Use a stable account reference; secrets never enter the JSON file.
-            if old.get("has_key") and api_key is None and (old.get("provider") != provider or old.get("base_url") != base_url.rstrip("/")):
-                raise AIError("Provider or endpoint changed; enter its credential explicitly.", "credentials")
+            self._require_credential_for_change(old, provider, base_url.rstrip("/"), api_key)
             ref = old.get("credential_ref", name)
             if api_key is not None:
                 self.secrets.set(ref, api_key)
@@ -93,10 +112,12 @@ class SettingsStore:
             raise AIError("Unsupported application preference.", "configuration")
         with self.lock:
             data = self._read()
-            from .execution import RequestOptions
             prefs = dict(data["apps"].get(app_id, {}))
             prefs.update(values)
-            RequestOptions.from_preferences(prefs)
+            try:
+                self._validate_preferences(prefs)
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise AIError("Invalid application preferences.", "configuration") from exc
             data["apps"][app_id] = prefs
             self._write(data)
 
@@ -115,7 +136,7 @@ class SettingsStore:
     def import_settings(self, path):
         try:
             incoming = json.loads(Path(path).read_text(encoding="utf-8"))
-            if incoming.get("version") != 2 or not isinstance(incoming.get("profiles"), dict) or not isinstance(incoming.get("apps"), dict):
+            if not isinstance(incoming, dict) or incoming.get("version") != 2 or not isinstance(incoming.get("profiles"), dict) or not isinstance(incoming.get("apps"), dict):
                 raise ValueError()
             profiles = {}
             for name, profile in incoming["profiles"].items():
@@ -124,19 +145,20 @@ class SettingsStore:
                 if not all(isinstance(profile.get(k, ""), str) for k in ("provider", "base_url", "model")):
                     raise ValueError()
                 profiles[name] = {k: profile.get(k, "") for k in ("provider", "base_url", "model")}
+                profiles[name]["base_url"] = profiles[name]["base_url"].rstrip("/")
             apps = {}
             for name, prefs in incoming["apps"].items():
                 if not isinstance(name, str) or not isinstance(prefs, dict):
                     raise ValueError()
-                from .execution import RequestOptions
-                RequestOptions.from_preferences(prefs)
+                self._validate_preferences(prefs)
                 apps[name] = {k: v for k, v in prefs.items() if k in {"profile", "model", "temperature", "max_tokens", "system", "timeout", "streaming"}}
-        except (ValueError, TypeError, AttributeError, OSError) as exc:
+        except (ValueError, TypeError, OverflowError, OSError, AIError) as exc:
             raise AIError("Invalid settings import; no changes made.", "configuration") from exc
         with self.lock:
             data = self._read()
             for name, profile in profiles.items():
                 old = data["profiles"].get(name, {})
+                self._require_credential_for_change(old, profile["provider"], profile["base_url"])
                 profile.update(credential_ref=old.get("credential_ref", name), has_key=old.get("has_key", False))
                 data["profiles"][name] = profile
             data["apps"].update(apps)

@@ -188,7 +188,10 @@ credential, preventing accidental reuse at a different address.
 Writes use atomic replacement and interprocess file locks. Every operation reads
 fresh state inside the lock so independently running apps retain each other's
 changes. Corrupt metadata is reported and preserved rather than overwritten.
-Configuration import merges profiles and app preferences, preserving local keys.
+Configuration import merges profiles and app preferences, preserving local keys
+only when the provider and normalized endpoint are unchanged. If an authenticated
+profile would change provider or endpoint, the entire import is rejected without
+writing settings; change that profile explicitly with its credential first.
 Export excludes credentials and credential references. It is not a key backup.
 The new engine logs neither authentication headers nor request contents.
 
