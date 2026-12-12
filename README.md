@@ -231,3 +231,15 @@ resource closure, errors, storage isolation, exports, imports and concurrent
 writes. Live provider access and Windows credential integration should also be
 checked on the target machine. Tool Core can later supply logging and job
 conventions without becoming a mandatory dependency.
+
+## Command-line tool: `cli/`
+
+`cli/aip.py` is a stdlib-only command-line client for OpenRouter, OpenAI, Anthropic,
+Google Gemini, Ollama, Strata and a custom endpoint. It lists providers and models,
+sends chat calls with a cost estimate, a $0.25 approval guard and a daily spend cap,
+keeps a spend log, and refreshes its provider list from this repository's
+`src/api_providers/providers.py`. See [cli/README.md](cli/README.md) and
+[cli/SKILL.md](cli/SKILL.md). Keys are read only from environment variables.
+
+    python3 cli/aip.py providers
+    python3 -m unittest discover -s tests -p 'test_aip.py' -v

@@ -1,0 +1,49 @@
+{
+ "source": "https://github.com/wyredone/api_providers",
+ "commit": "bd1ae9153b40da7883763a61ad3e0c31b1d5e439",
+ "file": "src/api_providers/providers.py",
+ "providers": [
+  {
+   "name": "OpenRouter",
+   "base_url": "https://openrouter.ai/api/v1",
+   "protocol": "openai",
+   "env_var": "OPENROUTER_API_KEY"
+  },
+  {
+   "name": "OpenAI",
+   "base_url": "https://api.openai.com/v1",
+   "protocol": "openai",
+   "env_var": "OPENAI_API_KEY"
+  },
+  {
+   "name": "Anthropic",
+   "base_url": "https://api.anthropic.com/v1",
+   "protocol": "anthropic",
+   "env_var": "ANTHROPIC_API_KEY"
+  },
+  {
+   "name": "Google Gemini",
+   "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+   "protocol": "openai",
+   "env_var": "GEMINI_API_KEY"
+  },
+  {
+   "name": "Ollama",
+   "base_url": "http://localhost:11434/api",
+   "protocol": "ollama",
+   "env_var": "OLLAMA_API_KEY"
+  },
+  {
+   "name": "Strata",
+   "base_url": "http://127.0.0.1:8080/v1",
+   "protocol": "openai",
+   "env_var": "STRATA_API_KEY"
+  },
+  {
+   "name": "Custom",
+   "base_url": "",
+   "protocol": "openai",
+   "env_var": "CUSTOM_API_KEY"
+  }
+ ]
+}

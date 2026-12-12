@@ -1,0 +1,4 @@
+{
+  "_comment": "daily_cap_usd: total spend allowed per Central day across ALL bots, enforced from spend.jsonl (Kevin's decision, Dec 11, 2026: $2.00). Applies even with --approve-cost. Missing or invalid values fall back to 2.00. There is no free-endpoint list any more: only Ollama on loopback is free.",
+  "daily_cap_usd": 2.00
+}
