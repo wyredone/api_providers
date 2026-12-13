@@ -1,5 +1,7 @@
 """Public AI client with app-specific profile resolution."""
 import time
+import warnings
+from .context import USE_CONFIGURED_LIMIT, ContextTrimWarning, configured_limit, plan_context
 from .providers import DEFAULTS, REGISTRY
 from .storage import SettingsStore
 from .types import AIError, ConnectionResult
@@ -15,16 +17,23 @@ class AIClient:
         self.timeout = timeout
         self.session = session
 
-    def _resolve(self, profile=None, model=None):
+    def _target(self, profile=None, model=None, *, load_key=False):
         prefs = self.store.app_preferences(self.app_id)
         name = profile or prefs.get("profile")
         if not name:
             raise AIError("Open AI Settings and select a profile for this app.", "configuration")
-        config = self.store.load_profile(name)
+        config = self.store.load_profile(name) if load_key else self.store.list_profiles().get(name)
+        if config is None:
+            raise AIError("Selected profile does not exist.", "configuration")
         provider = config["provider"]
         if provider not in REGISTRY:
             raise AIError("Provider is not registered.", "configuration")
         selected = model or (prefs.get("model") if name == prefs.get("profile") else None) or config.get("model", "")
+        return name, config, selected, prefs
+
+    def _resolve(self, profile=None, model=None):
+        _, config, selected, prefs = self._target(profile, model, load_key=True)
+        provider = config["provider"]
         adapter = REGISTRY[provider](provider, config["base_url"] or DEFAULTS[provider],
                                      api_key=config["api_key"], timeout=self.timeout, session=self.session)
         return adapter, selected, prefs
@@ -62,24 +71,48 @@ class AIClient:
                 raise AIError("Conversation must end with a user message.", "configuration")
         return ([{"role": "system", "content": system}] if system else []) + history
 
-    def generate(self, prompt=None, *, messages=None, system="", profile=None, model=None, temperature=_DEFAULT, max_tokens=None):
+    @staticmethod
+    def _plan(messages, profile, selected, prefs, max_tokens, context_limit):
+        if not selected:
+            raise AIError("Select a model in AI Settings.", "configuration")
+        limit = configured_limit(prefs, profile or prefs.get("profile"), selected) if context_limit is USE_CONFIGURED_LIMIT else context_limit
+        output = max_tokens if max_tokens is not None else prefs.get("max_tokens", 1024)
+        return plan_context(messages, output, limit)
+
+    def preview_context(self, prompt=None, *, messages=None, system="", profile=None, model=None,
+                        max_tokens=None, context_limit=USE_CONFIGURED_LIMIT):
+        """Preview the exact planned messages and estimated budget without API access or secrets."""
+        messages = self._messages(prompt, system, messages)
+        name, _, selected, prefs = self._target(profile, model)
+        return self._plan(messages, name, selected, prefs, max_tokens, context_limit)
+
+    @staticmethod
+    def _report_context(plan, callback):
+        if callback is not None:
+            callback(plan.report)
+        elif plan.report.removed_turns:
+            warnings.warn(plan.report.summary(), ContextTrimWarning, stacklevel=3)
+
+    def generate(self, prompt=None, *, messages=None, system="", profile=None, model=None, temperature=_DEFAULT,
+                 max_tokens=None, context_limit=USE_CONFIGURED_LIMIT, on_context=None):
         messages = self._messages(prompt, system, messages)
         adapter, selected, prefs = self._resolve(profile, model)
         try:
-            if not selected:
-                raise AIError("Select a model in AI Settings.", "configuration")
-            return adapter.generate(selected, messages, temperature if temperature is not _DEFAULT else prefs.get("temperature"),
-                                    max_tokens if max_tokens is not None else prefs.get("max_tokens", 1024))
+            plan = self._plan(messages, profile, selected, prefs, max_tokens, context_limit)
+            self._report_context(plan, on_context)
+            return adapter.generate(selected, plan.messages, temperature if temperature is not _DEFAULT else prefs.get("temperature"),
+                                    plan.report.reserved_output_tokens)
         finally:
             adapter.close()
 
-    def stream(self, prompt=None, *, messages=None, system="", profile=None, model=None, temperature=_DEFAULT, max_tokens=None, cancel=None):
+    def stream(self, prompt=None, *, messages=None, system="", profile=None, model=None, temperature=_DEFAULT,
+               max_tokens=None, cancel=None, context_limit=USE_CONFIGURED_LIMIT, on_context=None):
         messages = self._messages(prompt, system, messages)
         adapter, selected, prefs = self._resolve(profile, model)
         try:
-            if not selected:
-                raise AIError("Select a model in AI Settings.", "configuration")
-            yield from adapter.stream(selected, messages, temperature if temperature is not _DEFAULT else prefs.get("temperature"),
-                                      max_tokens if max_tokens is not None else prefs.get("max_tokens", 1024), cancel)
+            plan = self._plan(messages, profile, selected, prefs, max_tokens, context_limit)
+            self._report_context(plan, on_context)
+            yield from adapter.stream(selected, plan.messages, temperature if temperature is not _DEFAULT else prefs.get("temperature"),
+                                      plan.report.reserved_output_tokens, cancel)
         finally:
             adapter.close()

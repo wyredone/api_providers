@@ -58,9 +58,11 @@ class SettingsStore:
     @staticmethod
     def _validate_preferences(prefs):
         from .execution import RequestOptions
+        from .context import validate_limits
         if not isinstance(prefs, dict) or not all(isinstance(prefs.get(k, ""), str) for k in ("profile", "model")):
             raise ValueError("Invalid application preferences")
         RequestOptions.from_preferences(prefs)
+        validate_limits(prefs.get("context_limits", {}))
 
     @staticmethod
     def _require_credential_for_change(old, provider, base_url, api_key=None):
@@ -107,7 +109,7 @@ class SettingsStore:
         return profile
 
     def set_app_preferences(self, app_id, **values):
-        allowed = {"profile", "model", "temperature", "max_tokens", "system", "timeout", "streaming"}
+        allowed = {"profile", "model", "temperature", "max_tokens", "system", "timeout", "streaming", "context_limits"}
         if set(values) - allowed:
             raise AIError("Unsupported application preference.", "configuration")
         with self.lock:
@@ -120,6 +122,34 @@ class SettingsStore:
                 raise AIError("Invalid application preferences.", "configuration") from exc
             data["apps"][app_id] = prefs
             self._write(data)
+
+    def set_context_limit(self, app_id, profile, model, limit):
+        """Atomically set a model-specific budget; None removes that budget."""
+        from .context import validate_limit, validate_limits
+        validate_limit(limit)
+        if not all(isinstance(value, str) and value.strip() for value in (app_id, profile, model)):
+            raise AIError("Application, profile and model are required.", "configuration")
+        with self.lock:
+            data = self._read()
+            if profile not in data["profiles"]:
+                raise AIError("Selected profile does not exist.", "configuration")
+            prefs = data["apps"].setdefault(app_id, {})
+            limits = prefs.setdefault("context_limits", {})
+            models = limits.setdefault(profile, {})
+            if limit is None:
+                models.pop(model, None)
+                if not models:
+                    limits.pop(profile, None)
+                if not limits:
+                    prefs.pop("context_limits", None)
+            else:
+                models[model] = limit
+            validate_limits(limits)
+            self._write(data)
+
+    def get_context_limit(self, app_id, profile, model):
+        from .context import configured_limit
+        return configured_limit(self.app_preferences(app_id), profile, model)
 
     def app_preferences(self, app_id):
         with self.lock:
@@ -151,7 +181,7 @@ class SettingsStore:
                 if not isinstance(name, str) or not isinstance(prefs, dict):
                     raise ValueError()
                 self._validate_preferences(prefs)
-                apps[name] = {k: v for k, v in prefs.items() if k in {"profile", "model", "temperature", "max_tokens", "system", "timeout", "streaming"}}
+                apps[name] = {k: v for k, v in prefs.items() if k in {"profile", "model", "temperature", "max_tokens", "system", "timeout", "streaming", "context_limits"}}
         except (ValueError, TypeError, OverflowError, OSError, AIError) as exc:
             raise AIError("Invalid settings import; no changes made.", "configuration") from exc
         with self.lock:

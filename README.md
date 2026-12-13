@@ -97,7 +97,7 @@ helper in `api_providers.conversation` handles committed turns and chat files.
   apart from UTF-8 encoding. Partial responses from failed/cancelled requests
   can also be copied or saved. Comparison panels have independent Copy/Save.
 - **Retry Last Request:** repeat the latest request's original profile/model,
-  generation settings, effective system instructions, full context and staged
+  generation settings, effective system instructions, context budget and staged
   file contents. Successful retries replace the last answer instead of adding
   a duplicate turn. Failure leaves the prior committed answer intact. Retry is
   reset by New/Clear/Load and is not reconstructed from saved chat files.
@@ -149,8 +149,42 @@ calling worker thread and should enqueue UI updates. An explicitly supplied
 out still uses the application's saved temperature. Request timeout is respected
 by the runner and cancellation remains cooperative.
 
-Full chat history is sent on every follow-up; automatic context trimming and
-provider-specific context-limit discovery are future work.
+### Context window management
+
+Context budgeting is opt-in, scoped to the application ID, profile and exact model
+ID. In the demo, open Request Settings and choose **Configure selected model context
+limit**. Enter a total token budget, or 0 to disable it. For other apps:
+
+```python
+client.store.set_context_limit(client.app_id, "my-profile", "my-model", 8192)
+plan = client.preview_context(messages=history, system="Be concise",
+                              profile="my-profile", model="my-model", max_tokens=1024)
+print(plan.report.summary())
+answer = client.generate(messages=history, system="Be concise",
+                         profile="my-profile", model="my-model", max_tokens=1024,
+                         on_context=lambda report: print(report.summary()))
+```
+
+`generate` and `stream` both honor stored limits. Pass `context_limit=<positive
+integer>` to override a request or `context_limit=None` to disable it explicitly.
+`on_context` receives a `ContextReport` before the provider request; without a
+callback, trimmed requests emit `ContextTrimWarning`. `preview_context` makes no
+network request and does not read credentials. Request preview and demo statistics
+show estimated utilization and omitted turns. Retries retain the original budget;
+comparisons use the independent budgets of their selected models.
+
+The planner reserves the full requested output-token budget and removes oldest
+complete user/assistant pairs as necessary. It never removes system instructions,
+the latest user message (including attachments), or any saved chat history. If
+mandatory input and reserved output cannot fit, an `AIError` with category
+`context_overflow` is raised before contacting the provider. Estimates use UTF-8
+bytes divided by three, rounded up, plus message/request framing overhead; this
+is a heuristic, not exact tokenizer usage or a guaranteed upper bound. Choose a
+budget with extra headroom if necessary. Actual provider-reported usage remains
+separate. With no configured limit, full history is sent as before. Automatic
+context-limit discovery and provider-specific tokenizers remain future work.
+This feature applies to the reusable Python engine and demo; the standalone CLI
+retains its independent request behavior.
 
 ## Providers
 
