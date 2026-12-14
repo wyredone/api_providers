@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from .types import AIError
+from .structured import OutputPolicy
 
 PRESETS = {
     "Custom": "",
@@ -93,6 +94,8 @@ def preset_options(options, preset):
     if preset not in PRESETS:
         raise AIError("Unknown task preset.", "configuration")
     instruction = PRESETS[preset]
+    if preset == "Extract JSON" and options.output_policy.mode == "disabled":
+        options = replace(options, output_policy=OutputPolicy("json"))
     return replace(options, system="\n\n".join(text for text in (options.system, instruction) if text))
 
 

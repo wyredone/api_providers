@@ -109,7 +109,7 @@ helper in `api_providers.conversation` handles committed turns and chat files.
 - **Task preset:** Custom, Summarize, Rewrite, Classify Files, Extract JSON and
   Explain Code. Preset instructions layer onto the user's system instructions
   for the next request; existing custom prompt text is preserved. Extract JSON
-  requests JSON but does not yet validate generated responses or enforce a schema.
+  validates completed responses as strict JSON; invalid responses fail the request.
 - **Attach Files / Manage Files:** load TXT, Markdown, JSON and CSV as source text,
   preview individual files, and remove staged files. Supports UTF-8 (optional
   BOM) and BOM-marked UTF-16. JSON must parse; CSV reports row/column counts and
@@ -277,3 +277,17 @@ keeps a spend log, and refreshes its provider list from this repository's
 
     python3 cli/aip.py providers
     python3 -m unittest discover -s tests -p 'test_aip.py' -v
+
+### Structured output validation
+
+The request runner supports opt-in `OutputPolicy` from `api_providers.structured`.
+Set `RequestOptions(output_policy=OutputPolicy('json'))` for strict JSON, or
+`OutputPolicy('schema', schema=my_schema)` for JSON Schema Draft 2020-12.
+Set `allow_fences=True` to accept a single enclosing JSON Markdown fence.
+The Extract JSON task preset enables JSON validation by default. Validation runs
+on the complete response, including streamed responses; streamed text is still
+visible before validation. Invalid output produces `output_validation` and is
+not a successful chat turn. Successful `RequestResult.parsed_output` contains the
+parsed value (JSON null is represented by None). Policies are per-request, not
+persisted preferences. No automatic repair, paid retry, or remote schema reference
+fetching occurs. Direct AIClient calls and the standalone CLI remain unchanged.
