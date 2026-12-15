@@ -586,8 +586,8 @@ class TestSpendLogHardening(Base):
 
     def test_low_disk_fails_closed(self):
         s = self.serve_ok(); self.point("OPENROUTER_BASE_URL", s); self.log.write_text("")
-        fake = mock.Mock(f_bavail=1, f_frsize=4096)
-        with mock.patch.object(aip.os, "statvfs", return_value=fake):
+        fake = mock.Mock(free=4096)
+        with mock.patch.object(aip.shutil, "disk_usage", return_value=fake):
             rc, _, err = run("chat", "openrouter", "cheap/model", "hi")
         self.assertEqual(rc, 1); self.assertIn("1 MB", err); self.assertEqual(SINK, [])
 
@@ -617,6 +617,7 @@ class TestSpendLogHardening(Base):
         self.assertTrue(aip.log_spend({"ts": "2026-12-11T10:00:01-06:00", "bot": "after", "cost": 0.5}, self.log))
         rows, bad = aip.read_spend(self.log); self.assertEqual(len(rows), 1); self.assertEqual(bad, 1)
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not Windows ACLs")
     def test_log_mode_is_group_writable_not_world_writable(self):
         aip.log_spend({"ts": "2026-12-11T10:00:00-06:00"}, self.log)
         self.assertEqual(stat_mode(self.log) & 0o022, 0o020)

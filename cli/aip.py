@@ -20,6 +20,11 @@ try:
 except ImportError:  # non-POSIX: locking degrades to a no-op
     fcntl = None
 
+if os.name == "nt":
+    import msvcrt
+else:
+    msvcrt = None
+
 HERE = Path(__file__).resolve().parent
 DEFS = HERE / "providers.json"
 PREVIOUS = HERE / "providers.previous.json"   # the definitions that the last accepted change replaced
@@ -532,6 +537,35 @@ def bot_name(arg=None):
     return one_line(arg or os.environ.get("AIP_BOT") or os.environ.get("USER") or "unknown", 60)
 
 
+def lock_fd(fd, exclusive=True, wait=None):
+    """Lock an open descriptor across processes; Windows uses an exclusive byte lock."""
+    if fcntl is not None and wait is None:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        return
+    end = None if wait is None else time.monotonic() + wait
+    while True:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            elif msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                raise AipError("File locking is unsupported on this platform.")
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            if end is not None and time.monotonic() >= end:
+                raise AipError("Timed out waiting for file lock.") from exc
+            time.sleep(0.05)
+
+
+def read_last_byte(fd, size):
+    os.lseek(fd, size - 1, os.SEEK_SET)
+    return os.read(fd, 1)
+
+
 @contextlib.contextmanager
 def flock(path, exclusive=True, wait=None):
     """Advisory file lock; wait=None blocks, otherwise polls up to `wait` seconds."""
@@ -543,19 +577,7 @@ def flock(path, exclusive=True, wait=None):
         raise AipError("Cannot open the lock file %s (%s)." % (Path(path).name, e.strerror))
     try:
         with contextlib.suppress(OSError): os.chmod(str(path), 0o664)
-        if fcntl:
-            op = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-            if wait is None:
-                fcntl.flock(fd, op)
-            else:
-                end = time.monotonic() + wait
-                while True:
-                    try:
-                        fcntl.flock(fd, op | fcntl.LOCK_NB); break
-                    except OSError:
-                        if time.monotonic() > end:
-                            raise AipError("Another refresh is running; gave up waiting for the lock after %ss." % wait)
-                        time.sleep(0.1)
+        lock_fd(fd, exclusive, wait)
         yield
     finally:
         os.close(fd)  # closing releases the lock
@@ -582,8 +604,8 @@ def check_log_writable(path):
         except FileNotFoundError:
             d = path.parent
             if not (d.is_dir() and os.access(str(d), os.W_OK)): raise OSError(errno.EACCES, "folder not writable")
-            free = os.statvfs(str(d))
-            if free.f_bavail * free.f_frsize < MIN_FREE_BYTES: raise OSError(errno.ENOSPC, "less than 1 MB free")
+            free = shutil.disk_usage(d).free
+            if free < MIN_FREE_BYTES: raise OSError(errno.ENOSPC, "less than 1 MB free")
             return
         if stat.S_ISLNK(st.st_mode): raise OSError(errno.ELOOP, "is a symlink")
         if stat.S_ISREG(st.st_mode) and not st.st_mode & 0o222: raise OSError(errno.EACCES, "file is read-only")
@@ -591,8 +613,8 @@ def check_log_writable(path):
         fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
         try:
             if stat.S_ISREG(st.st_mode):
-                free = os.statvfs(str(path))
-                if free.f_bavail * free.f_frsize < MIN_FREE_BYTES: raise OSError(errno.ENOSPC, "less than 1 MB free")
+                free = shutil.disk_usage(path.parent).free
+                if free < MIN_FREE_BYTES: raise OSError(errno.ENOSPC, "less than 1 MB free")
             elif stat.S_ISCHR(st.st_mode):
                 os.write(fd, b"\n")  # probe a device such as /dev/full; blank lines are ignored by readers
             else:
@@ -609,20 +631,23 @@ def log_spend(entry, path=None):
     path = Path(path or DEFAULT_LOG)
     line = (json.dumps(entry, separators=(",", ":"), default=str, allow_nan=False) + "\n").encode()
     try:
-        fd = os.open(str(path), os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o664)
+        fd = os.open(str(path), os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o664)
     except OSError:
         return False
     try:
-        if fcntl: fcntl.flock(fd, fcntl.LOCK_EX)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            lock_fd(fd)
         st = os.fstat(fd)
         size = st.st_size
         if stat.S_ISREG(st.st_mode):
             if size == 0:
-                with contextlib.suppress(OSError): os.fchmod(fd, 0o664)
+                if os.name != "nt" and hasattr(os, "fchmod"):
+                    with contextlib.suppress(OSError): os.fchmod(fd, 0o664)
             else:
                 with contextlib.suppress(OSError):
-                    if os.pread(fd, 1, size - 1) != b"\n": line = b"\n" + line   # heal a file that ends mid-line
+                    if read_last_byte(fd, size) != b"\n": line = b"\n" + line   # heal a file that ends mid-line
         try:
+            os.lseek(fd, 0, os.SEEK_END) if stat.S_ISREG(st.st_mode) else None
             n = os.write(fd, line)
             if n != len(line): raise OSError(errno.ENOSPC, "short write")
         except OSError:
@@ -631,6 +656,8 @@ def log_spend(entry, path=None):
             return False
         with contextlib.suppress(OSError): os.fsync(fd)
         return True
+    except (OSError, AipError):
+        return False
     finally:
         os.close(fd)
 
