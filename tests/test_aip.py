@@ -895,8 +895,7 @@ class TestBudgetSerialization(Base):
         lock = Path(aip.DEFAULT_LOG).with_name(Path(aip.DEFAULT_LOG).name + ".budget.lock")
         def attempt():
             try:
-                with aip.flock(lock, wait=10):
-                    results.append(aip.chat_with_budget(args, provider, [], 0, 0, 1000, "test"))
+                results.append(aip.chat_with_budget(args, provider, [], 0, 0, 1000, "test"))
             except aip.AipError as exc:
                 results.append(str(exc))
         first = threading.Thread(target=attempt)
@@ -906,6 +905,8 @@ class TestBudgetSerialization(Base):
             try:
                 self.assertTrue(entered.wait(5))
                 second.start()
+                second.join(5)
+                self.assertFalse(second.is_alive(), "authorization blocked by network call")
             finally:
                 release.set()
                 first.join(10)
@@ -928,6 +929,56 @@ class TestBudgetSerialization(Base):
         row = json.loads(self.log.read_text().splitlines()[0])
         self.assertIsNone(row["cost"])
         self.assertAlmostEqual(aip.today_spend(), row["est_cost"])
+
+
+class TestPersistentReservations(Base):
+    def test_interrupted_reservation_survives_reopen(self):
+        import types
+        args = types.SimpleNamespace(model="test", approve_cost=False,
+                                     max_tokens=100, temperature=None, bot="test")
+        pv = types.SimpleNamespace(name="OpenAI")
+        with contextlib.redirect_stderr(io.StringIO()):
+            with aip.budget_transaction() as conn:
+                entry, _, rid = aip.authorize_budget(args, pv, 0, 0, 1000, "test", conn)
+        self.assertAlmostEqual(aip.today_spend(), 0.1)
+        self.assertFalse(self.log.exists())
+        entry["cost"] = 0.03
+        aip.settle_reservation(rid, entry)
+        self.assertAlmostEqual(aip.today_spend(), 0.03)
+        entry["cost"] = 0.0
+        aip.settle_reservation(rid, entry)
+        self.assertAlmostEqual(aip.today_spend(), 0.03)
+
+    def test_failed_log_write_keeps_charge(self):
+        import types
+        args = types.SimpleNamespace(model="test", approve_cost=False,
+                                     max_tokens=100, temperature=None, bot="test")
+        pv = types.SimpleNamespace(name="OpenAI",
+            chat=lambda *a: ("ok", {"cost": 0.04}, "stop"))
+        with mock.patch.object(aip, "log_spend", return_value=False):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(aip.chat_with_budget(args, pv, [], 0, 0, 1000, "test"), 3)
+        self.assertAlmostEqual(aip.today_spend(), 0.04)
+
+    def test_parallel_requests_within_cap(self):
+        import types
+        self.cfg.write_text(json.dumps({"daily_cap_usd": 0.5}))
+        barrier = threading.Barrier(2, timeout=5)
+        results = []
+        def chat(*args):
+            barrier.wait()
+            return "ok", {"cost": 0.05}, "stop"
+        pv = types.SimpleNamespace(name="OpenAI", chat=chat)
+        args = types.SimpleNamespace(model="test", approve_cost=False,
+                                     max_tokens=100, temperature=None, bot="test")
+        def run_call():
+            results.append(aip.chat_with_budget(args, pv, [], 0, 0, 1000, "test"))
+        threads = [threading.Thread(target=run_call) for _ in range(2)]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for th in threads: th.start()
+            for th in threads: th.join(10)
+        self.assertEqual(results, [0, 0])
+        self.assertAlmostEqual(aip.today_spend(), 0.1)
 
 
 class TestDocs(unittest.TestCase):

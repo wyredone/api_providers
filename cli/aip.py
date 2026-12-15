@@ -13,6 +13,8 @@ import argparse, ast, contextlib, datetime, errno, json, math, os, re, shutil, s
 import tempfile, threading, time
 import socket
 import posixpath
+import sqlite3
+import uuid
 import urllib.error, urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
@@ -720,25 +722,90 @@ def read_spend(path=None):
 def money(x): return "$%.6f" % x
 
 
-def today_spend(path=None):
-    """Total spent today (Central calendar day, midnight to midnight) in the shared log. A row whose cost is unknown counts at its
-    worst-case estimate. Fails closed: a log that exists but cannot be read is an error."""
+@contextlib.contextmanager
+def budget_transaction(path=None):
+    ledger = Path(path or DEFAULT_LOG)
+    db = ledger.with_name(ledger.name + ".budget.sqlite3")
+    conn = None
+    try:
+        try:
+            if is_link_stat(os.lstat(db)):
+                raise AipError("Refused symlink or reparse-point budget database.")
+        except FileNotFoundError:
+            pass
+        conn = sqlite3.connect(str(db), timeout=30, isolation_level=None)
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""CREATE TABLE IF NOT EXISTS reservations (
+            id TEXT PRIMARY KEY, ts TEXT NOT NULL, estimate REAL NOT NULL,
+            final REAL, state TEXT NOT NULL CHECK(state IN ('reserved','settled'))
+        )""")
+        yield conn
+        conn.commit()
+    except sqlite3.Error as exc:
+        raise AipError("Budget database unavailable; cannot safely authorize or reconcile spend.") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def budget_rows(conn, nowl):
+    result = {}
+    for rid, ts, estimate, final, state in conn.execute(
+            "SELECT id, ts, estimate, final, state FROM reservations"):
+        try:
+            day = datetime.datetime.fromisoformat(ts).astimezone(nowl.tzinfo).date()
+        except (ValueError, TypeError):
+            raise AipError("Invalid reservation timestamp in budget database.")
+        if day != nowl.date():
+            continue
+        value = estimate if state == "reserved" or final is None else final
+        if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise AipError("Invalid reservation amount in budget database.")
+        result[rid] = value
+    return result
+
+
+def today_spend(path=None, conn=None):
+    """Include unresolved reservations, counting matching JSONL records only once."""
     path = Path(path or DEFAULT_LOG)
-    nowl = now_local(); total = 0.0
+    if conn is None:
+        with budget_transaction(path) as transaction:
+            return today_spend(path, transaction)
+    nowl = now_local()
+    reserved = budget_rows(conn, nowl)
+    legacy = 0.0
     try:
         f = open(path, "rb")
     except FileNotFoundError:
-        return 0.0
-    except OSError as e:
-        raise AipError("Cannot read the spend log %s (%s); nothing was sent." % (clean(path), e.strerror or "error"))
+        return sum(reserved.values())
+    except OSError as exc:
+        raise AipError("Cannot read the spend log; nothing was sent.") from exc
     with f:
         for raw in f:
-            if not raw.strip(): continue
-            try: row = coerce_row(json.loads(raw))
-            except (ValueError, RecursionError): continue
-            if row is None or row["ts"].astimezone(nowl.tzinfo).date() != nowl.date(): continue
-            total += row["cost"] if row["cost"] is not None else (row["est"] or 0.0)
-    return total
+            if not raw.strip():
+                continue
+            try:
+                data = json.loads(raw)
+                row = coerce_row(data)
+            except (ValueError, RecursionError):
+                continue
+            if row is None or row["ts"].astimezone(nowl.tzinfo).date() != nowl.date():
+                continue
+            amount = row["cost"] if row["cost"] is not None else (row["est"] or 0.0)
+            rid = data.get("reservation_id")
+            if isinstance(rid, str) and rid in reserved:
+                reserved[rid] = max(reserved[rid], amount)
+            else:
+                legacy += amount
+    return legacy + sum(reserved.values())
+
+
+def settle_reservation(rid, entry):
+    """Idempotent: first settlement wins; unknown actual cost retains the estimate."""
+    with budget_transaction() as conn:
+        conn.execute("UPDATE reservations SET final=?, state='settled' WHERE id=? AND state='reserved'",
+                     (entry["cost"], rid))
 
 
 def cmd_spend(a):
@@ -894,19 +961,16 @@ def cmd_chat(a):
 
     tin, pi, po, basis = estimate_parts(pv, a.model, msgs)
     for t in log_targets(): check_log_writable(t)   # fail closed: no record, no call
-    # All cooperating CLI processes use the same budget lock, independently of extra log targets.
-    budget_lock = Path(DEFAULT_LOG).with_name(Path(DEFAULT_LOG).name + ".budget.lock")
-    with flock(budget_lock, wait=max(30, a.timeout * 2)):
-        return chat_with_budget(a, pv, msgs, tin, pi, po, basis)
+    return chat_with_budget(a, pv, msgs, tin, pi, po, basis)
 
 
-def chat_with_budget(a, pv, msgs, tin, pi, po, basis):
+def authorize_budget(a, pv, tin, pi, po, basis, conn):
     approved = bool(a.approve_cost)
     explicit = a.max_tokens is not None
     max_tokens = a.max_tokens if explicit else DEFAULT_MAX_TOKENS
     cap = load_config()["daily_cap_usd"]
     free = pi == 0 and po == 0
-    spent = 0.0 if free else today_spend()
+    spent = 0.0 if free else today_spend(conn=conn)
     est = (tin * pi + max_tokens * po) / 1e6
     note = ""
     if not explicit and not free:
@@ -931,6 +995,17 @@ def chat_with_budget(a, pv, msgs, tin, pi, po, basis):
              "provider": pv.name, "model": a.model[:200], "est_cost": round(est, 6), "max_tokens": max_tokens,
              "approved_over_limit": approved and est > COST_LIMIT,
              "status": "error", "prompt_tokens": None, "completion_tokens": None, "cost": None, "cost_source": "none"}
+    rid = uuid.uuid4().hex
+    entry["reservation_id"] = rid
+    conn.execute("INSERT INTO reservations VALUES (?, ?, ?, NULL, 'reserved')",
+                 (rid, entry["ts"], est))
+    return entry, max_tokens, rid
+
+
+def chat_with_budget(a, pv, msgs, tin, pi, po, basis):
+    with budget_transaction() as conn:
+        entry, max_tokens, rid = authorize_budget(a, pv, tin, pi, po, basis, conn)
+    # The reservation is committed before network I/O; no database lock spans the call.
     text = ""
     try:
         text, usage, reason = pv.chat(a.model, msgs, max_tokens, a.temperature)
@@ -947,7 +1022,12 @@ def chat_with_budget(a, pv, msgs, tin, pi, po, basis):
         entry.update(prompt_tokens=pt, completion_tokens=ct, cost=None if cost is None else round(cost, 8), cost_source=source,
                      status="ok" if text.strip() else "empty")
     finally:
-        failed = record_spend(entry)   # always: the call was sent, so it is recorded even when parsing crashed
+        try:
+            settle_reservation(rid, entry)
+        except AipError:
+            # The original estimate remains reserved if settlement fails.
+            print("aip: warning: budget reconciliation failed; reservation retained.", file=sys.stderr)
+        failed = record_spend(entry)   # compatibility reporting; database retains charge even if this fails
     line = "[usage] model=%s prompt_tokens=%s completion_tokens=%s finish=%s" % (clean(a.model), pt, ct, clean(reason))
     if cost is not None: line += " cost=$%.6f (%s)" % (cost, source)
     if not text.strip():

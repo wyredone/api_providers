@@ -16,3 +16,6 @@ cli/repo.old-*/
 cli/repo.new.*/
 cli/.refresh.lock
 cli/backup-*/
+
+cli/spend.jsonl.budget.lock
+cli/spend.jsonl.budget.sqlite3*
