@@ -384,7 +384,7 @@ class TestRefresh(unittest.TestCase):
         self.commit(self.PY + "# rewritten\n", amend=True)          # history rewritten: fast-forward impossible
         rc, out, err = self.refresh(); self.assertEqual(rc, 0, out + err); self.assertIn("re-cloned", out)
         self.assertTrue(list(self.tool.glob("repo.old-*-diverged-*")))
-        shutil.rmtree(aip.CLONE); aip.CLONE.mkdir(); self.git("init", "-q", cwd=aip.CLONE)   # interrupted clone: repo with no commits
+        aip.remove_tree(aip.CLONE); aip.CLONE.mkdir(); self.git("init", "-q", cwd=aip.CLONE)   # interrupted clone: repo with no commits
         rc, out, err = self.refresh(); self.assertEqual(rc, 0, out + err); self.assertIn("re-cloned", out)
         self.assertTrue(list(self.tool.glob("repo.old-*-broken-*")))
 
@@ -411,8 +411,11 @@ class TestRefresh(unittest.TestCase):
 
     def test_symlinked_providers_py_refused(self):
         secret = self.t / "secret.py"; secret.write_text('DEFAULTS = {"X": "https://SECRET-VALUE.example/v1"}\n')
-        f = self.origin / "src/api_providers/providers.py"; f.unlink(); os.symlink(str(secret), f)
-        self.git("add", "-A", cwd=self.origin); self.git("commit", "-qm", "sym", cwd=self.origin)
+        # Stage a Git symlink directly: works even without Windows symlink privileges.
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.origin,
+                              input=str(secret), text=True, capture_output=True, check=True).stdout.strip()
+        self.git("update-index", "--cacheinfo", "120000," + blob + ",src/api_providers/providers.py", cwd=self.origin)
+        self.git("commit", "-qm", "sym", cwd=self.origin)
         rc, out, err = self.refresh("--accept-changes"); self.assertEqual(rc, 1); self.assertNotIn("SECRET-VALUE", out + err); self.assertIn("symlink", err)
 
     def test_hostile_source_does_not_run_and_is_one_line(self):
@@ -576,12 +579,25 @@ class TestSpendLogHardening(Base):
         s = self.serve_ok(); self.point("OPENROUTER_BASE_URL", s)
         self.log.write_text(""); os.chmod(self.log, 0o444)
         rc, _, err = run("chat", "openrouter", "cheap/model", "hi"); self.assertEqual(rc, 1); self.assertIn("not usable", err); self.assertEqual(SINK, [])
-        os.chmod(self.log, 0o664); os.unlink(self.log); os.symlink("/etc/hostname", self.log)
-        rc, _, err = run("chat", "openrouter", "cheap/model", "hi"); self.assertEqual(rc, 1); self.assertEqual(SINK, [])
-        os.unlink(self.log)
-        with mock.patch.dict(os.environ, {"AIP_SPEND_LOG": "/dev/full"}):
+        os.chmod(self.log, 0o664); os.unlink(self.log)
+        target = Path(self.tmp.name) / "target.txt"; target.write_text("unchanged")
+        try:
+            os.symlink(str(target), self.log)
+        except OSError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                raise
+            # Simulate the reparse-point metadata when symlink privileges are unavailable.
+            self.log.write_text("")
+            with mock.patch.object(aip, "is_link_stat", return_value=True):
+                rc, _, err = run("chat", "openrouter", "cheap/model", "hi"); self.assertEqual(rc, 1); self.assertEqual(SINK, [])
+        else:
             rc, _, err = run("chat", "openrouter", "cheap/model", "hi"); self.assertEqual(rc, 1); self.assertEqual(SINK, [])
-        with mock.patch.dict(os.environ, {"AIP_SPEND_LOG": "/nonexistent-dir/x.jsonl"}):
+        os.unlink(self.log)
+        self.assertEqual(target.read_text(), "unchanged")
+        if Path("/dev/full").exists() and os.name != "nt":
+            with mock.patch.dict(os.environ, {"AIP_SPEND_LOG": "/dev/full"}):
+                rc, _, err = run("chat", "openrouter", "cheap/model", "hi"); self.assertEqual(rc, 1); self.assertEqual(SINK, [])
+        with mock.patch.dict(os.environ, {"AIP_SPEND_LOG": str(Path(self.tmp.name) / "missing" / "x.jsonl")}):
             rc, _, err = run("chat", "openrouter", "cheap/model", "hi"); self.assertEqual(rc, 1); self.assertEqual(SINK, [])
 
     def test_low_disk_fails_closed(self):
@@ -596,8 +612,11 @@ class TestSpendLogHardening(Base):
         other = Path(self.tmp.name) / "other.jsonl"
         with mock.patch.dict(os.environ, {"AIP_SPEND_LOG": str(other)}):
             self.assertEqual(run("chat", "openrouter", "cheap/model", "hi")[0], 0)
-        with mock.patch.dict(os.environ, {"AIP_SPEND_LOG": "/dev/null"}):
+        # A second writable destination must never replace the shared ledger.
+        second = Path(self.tmp.name) / "second.jsonl"
+        with mock.patch.dict(os.environ, {"AIP_SPEND_LOG": str(second)}):
             self.assertEqual(run("chat", "openrouter", "cheap/model", "hi")[0], 0)
+        self.assertEqual(len(second.read_text().splitlines()), 1)
         self.assertEqual(len(self.log.read_text().splitlines()), 2); self.assertEqual(len(other.read_text().splitlines()), 1)
 
     def test_short_write_rolled_back_and_next_record_clean(self):
@@ -819,6 +838,7 @@ class TestResidualFixes(Base):
         t0 = time.monotonic(); rc, _, err = run("chat", "openrouter", "cheap/model", "hi", "--timeout", "1")
         self.assertEqual(rc, 1); self.assertLess(time.monotonic() - t0, 5)
 
+    @unittest.skipUnless(hasattr(__import__("signal"), "setitimer"), "POSIX timer unavailable")
     def test_outer_timer_is_restored(self):
         import signal
         signal.setitimer(signal.ITIMER_REAL, 30); signal.signal(signal.SIGALRM, signal.SIG_DFL)
@@ -837,6 +857,7 @@ class TestResidualFixes(Base):
                 self.assertEqual(run("chat", "openrouter", "cheap/model", "hi")[0], 0)
         self.assertEqual(len(self.log.read_text().splitlines()), 3)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFO unavailable")
     def test_fifo_log_fails_closed_without_hanging(self):
         s = self.serve({("GET", "/models"): or_models, ("POST", "/chat/completions"): chat_ok}); self.point("OPENROUTER_BASE_URL", s)
         fifo = Path(self.tmp.name) / "fifo"; os.mkfifo(fifo)
@@ -847,6 +868,7 @@ class TestResidualFixes(Base):
     def test_credential_names_blocked_and_abbreviations_rejected(self):
         for name in ("credentials.json", "secrets.yaml", "service-account-prod.json", "token.txt", "keys.kdbx", "x.jks"):
             self.assertIsNotNone(aip.blocked_input_file("/tmp/" + name), name)
+        self.assertIsNotNone(aip.blocked_input_file(r"C:\Users\user\.ssh\config"))
         self.assertIsNotNone(aip.blocked_input_file("/home/x/.ssh/config")); self.assertIsNone(aip.blocked_input_file("/tmp/notes.txt"))
         self.assertEqual(run("chat", "openrouter", "m", "hi", "--approve")[0], 2); self.assertEqual(run("chat", "openrouter", "m", "hi", "--max", "5")[0], 2)
 

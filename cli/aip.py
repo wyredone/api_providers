@@ -11,6 +11,8 @@ logged to a shared spend log (no prompts, no keys); see the `spend` command.
 """
 import argparse, ast, contextlib, datetime, errno, json, math, os, re, shutil, signal, stat, subprocess, sys
 import tempfile, threading, time
+import socket
+import posixpath
 import urllib.error, urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
@@ -202,7 +204,7 @@ def alarm(seconds):
     use = (hasattr(signal, "setitimer") and threading.current_thread() is threading.main_thread())
     if not use:
         yield; return
-    def handler(signum, frame): raise _Deadline()
+    def handler(signum, frame): raise _Deadline("request timed out")
     outer_left, outer_interval = signal.getitimer(signal.ITIMER_REAL)   # an outer timer of the caller is restored afterwards
     started = time.monotonic()
     old = signal.signal(signal.SIGALRM, handler)
@@ -266,7 +268,7 @@ class Prov:
         return h
 
     def _fetch(self, req):
-        if threading.current_thread() is threading.main_thread() or not hasattr(signal, "setitimer"):
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "setitimer"):
             return self._fetch_inner(req)
         # Other threads cannot use a timer signal: run the request in a helper thread and stop waiting at the deadline.
         box = {}
@@ -274,7 +276,7 @@ class Prov:
             try: box["ok"] = self._fetch_inner(req)
             except BaseException as e: box["err"] = e
         t = threading.Thread(target=work, daemon=True); t.start(); t.join(self.timeout)
-        if t.is_alive(): raise _Deadline()
+        if t.is_alive(): raise _Deadline("request timed out")
         if "err" in box: raise box["err"]
         return box["ok"]
 
@@ -286,7 +288,7 @@ class Prov:
                 with opener.open(req, timeout=self.timeout) as r:
                     chunks, size = [], 0
                     while True:
-                        if time.monotonic() > deadline: raise _Deadline()
+                        if time.monotonic() > deadline: raise _Deadline("request timed out")
                         chunk = r.read1(65536) if hasattr(r, "read1") else r.read(65536)
                         if not chunk: break
                         size += len(chunk); chunks.append(chunk)
@@ -315,10 +317,10 @@ class Prov:
                                "Check the base URL (%s)." % (self.name, e.code, baseenv(self.name)))
             detail = one_line(redact(getattr(e, "aip_body", b"").decode(errors="replace"), [self.key]), 300) or "(no detail)"
             raise AipError("HTTP %s from %s %s: %s" % (e.code, self.name, path, detail))
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):
             raise AipError("Request to %s timed out after %ss (use --timeout)." % (self.name, self.timeout))
         except urllib.error.URLError as e:
-            if isinstance(e.reason, TimeoutError):
+            if isinstance(e.reason, (TimeoutError, socket.timeout)):
                 raise AipError("Request to %s timed out after %ss (use --timeout)." % (self.name, self.timeout))
             raise AipError("Request to %s failed: %s" % (self.name, one_line(redact(e.reason, [self.key]))))
         except (OSError, ValueError) as e:
@@ -595,6 +597,10 @@ def log_targets():
     return t
 
 
+def is_link_stat(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
 def check_log_writable(path):
     """Fail closed BEFORE a call is sent: the log must be a writable regular file (or char device) with disk room."""
     path = Path(path)
@@ -607,7 +613,7 @@ def check_log_writable(path):
             free = shutil.disk_usage(d).free
             if free < MIN_FREE_BYTES: raise OSError(errno.ENOSPC, "less than 1 MB free")
             return
-        if stat.S_ISLNK(st.st_mode): raise OSError(errno.ELOOP, "is a symlink")
+        if is_link_stat(st): raise OSError(errno.ELOOP, "is a symlink or reparse point")
         if stat.S_ISREG(st.st_mode) and not st.st_mode & 0o222: raise OSError(errno.EACCES, "file is read-only")
         if not (stat.S_ISREG(st.st_mode) or stat.S_ISCHR(st.st_mode)): raise OSError(errno.EINVAL, "not a regular file")
         fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
@@ -629,6 +635,13 @@ def log_spend(entry, path=None):
     """Append ONE JSON line with ONE write under a lock (several bots can write at once).
     Returns True when the record is safely on disk. A short or failed write is rolled back so no half line is left."""
     path = Path(path or DEFAULT_LOG)
+    try:
+        if is_link_stat(os.lstat(path)):
+            return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
     line = (json.dumps(entry, separators=(",", ":"), default=str, allow_nan=False) + "\n").encode()
     try:
         fd = os.open(str(path), os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o664)
@@ -814,17 +827,20 @@ def cmd_models(a):
 
 def blocked_input_file(path):
     """Refuse files that would leak secrets or never end: /proc, /sys, /dev, the private-secrets folder, env-like and key files."""
-    real = os.path.realpath(path)
-    for d in BLOCKED_DIRS:
-        if real == d or real.startswith(d + "/"):
-            return "files under %s are never sent to a model" % d
-    base = os.path.basename(real).lower()
-    parts = set(real.lower().split("/"))
-    if (base in (".env", "environ", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".npmrc", ".pgpass", ".git-credentials", ".pypirc")
-            or base.startswith((".env.", "credentials", "secret", "service-account", "client_secret", "token", "apikey", "api_key"))
-            or base.endswith((".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"))
-            or parts & {".ssh", ".aws", ".gnupg", ".kube", ".docker"}):
-        return "environment, key and credential files are never sent to a model"
+    spellings = [posixpath.normpath(str(p).replace("\\", "/")).lower()
+                 for p in (path, os.path.realpath(path))]
+    for real in spellings:
+        for d in BLOCKED_DIRS:
+            if real == d or real.startswith(d + "/"):
+                return "files under %s are never sent to a model" % d
+    names = {posixpath.basename(p).split(":")[0].rstrip(" .") for p in spellings}
+    parts = {part.rstrip(" .") for p in spellings for part in p.split("/")}
+    for base in names:
+        if (base in (".env", "environ", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".npmrc", ".pgpass", ".git-credentials", ".pypirc")
+                or base.startswith((".env.", "credentials", "secret", "service-account", "client_secret", "token", "apikey", "api_key"))
+                or base.endswith((".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"))
+                or parts & {".ssh", ".aws", ".gnupg", ".kube", ".docker"}):
+            return "environment, key and credential files are never sent to a model"
     return None
 
 
@@ -977,6 +993,25 @@ def atomic_write(path, text):
         raise
 
 
+def remove_tree(path, ignore_errors=False):
+    """Remove Git clones containing read-only objects on Windows."""
+    def retry(func, name, info):
+        if os.name == "nt" and isinstance(info[1], PermissionError) and not os.path.islink(name):
+            try:
+                os.chmod(name, stat.S_IREAD | stat.S_IWRITE)
+                func(name)
+                return
+            except OSError:
+                if ignore_errors:
+                    return
+                raise
+        if not ignore_errors:
+            raise info[1]
+    if not os.path.lexists(path):
+        return
+    shutil.rmtree(path, onerror=retry)
+
+
 def cmd_refresh(a):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     parent = CLONE.parent
@@ -998,12 +1033,12 @@ def cmd_refresh(a):
         os.replace(str(CLONE), str(dest))
         olds = sorted(p for p in parent.glob(CLONE.name + ".old-*") if p.is_dir())   # timestamp comes first, so name order = age
         for p in olds[:-2]:
-            if p != dest: shutil.rmtree(p, ignore_errors=True)   # keep the two newest copies we set aside, never the one just made
+            if p != dest: remove_tree(p, ignore_errors=True)   # keep the two newest copies we set aside, never the one just made
         return dest
 
     def fresh_clone(kind=None):
         tmp = parent / ("%s.new.%d" % (CLONE.name, os.getpid()))
-        shutil.rmtree(tmp, ignore_errors=True)
+        remove_tree(tmp, ignore_errors=True)
         try:
             git("clone", "-q", REPO_URL, str(tmp))
             git("-C", str(tmp), "rev-parse", "--verify", "HEAD")
@@ -1012,11 +1047,11 @@ def cmd_refresh(a):
             os.replace(str(tmp), str(CLONE))
             return note
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)   # nothing half-made is ever left behind
+            remove_tree(tmp, ignore_errors=True)   # nothing half-made is ever left behind
 
     notes = []
     with flock(LOCK_FILE, wait=max(a.timeout * 2, 30)):
-        for stale in parent.glob(CLONE.name + ".new.*"): shutil.rmtree(stale, ignore_errors=True)   # from killed runs; we hold the lock
+        for stale in parent.glob(CLONE.name + ".new.*"): remove_tree(stale, ignore_errors=True)   # from killed runs; we hold the lock
         if not CLONE.exists():
             fresh_clone()
         else:
@@ -1035,6 +1070,9 @@ def cmd_refresh(a):
         commit = git("-C", str(CLONE), "rev-parse", "HEAD")
         pyfile = CLONE / "src/api_providers/providers.py"
         try:
+            tree_entry = git("-C", str(CLONE), "ls-tree", "HEAD", "--", "src/api_providers/providers.py")
+            if tree_entry.startswith("120000 "):
+                raise AipError("providers.py in the clone is a Git symlink; refused.")
             if pyfile.is_symlink() or not str(os.path.realpath(pyfile)).startswith(str(os.path.realpath(CLONE)) + os.sep):
                 raise AipError("providers.py in the clone is a symlink or points outside the clone; refused.")
             if pyfile.stat().st_size > 1024 * 1024:
