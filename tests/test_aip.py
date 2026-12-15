@@ -876,6 +876,60 @@ class TestResidualFixes(Base):
         pass   # covered in TestRefresh.test_repeated_force_pushes_keep_two_newest
 
 
+class TestBudgetSerialization(Base):
+    def test_two_concurrent_calls_cannot_both_pass_daily_cap(self):
+        import types
+        self.cfg.write_text(json.dumps({"daily_cap_usd": 0.15}))
+        entered = threading.Event()
+        release = threading.Event()
+        calls, results = [], []
+        def chat(*args):
+            calls.append(1)
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test synchronization timed out")
+            return "ok", {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.1}, "stop"
+        provider = types.SimpleNamespace(name="OpenAI", chat=chat)
+        args = types.SimpleNamespace(model="test-model", approve_cost=False,
+                                     max_tokens=100, temperature=None, bot="test")
+        lock = Path(aip.DEFAULT_LOG).with_name(Path(aip.DEFAULT_LOG).name + ".budget.lock")
+        def attempt():
+            try:
+                with aip.flock(lock, wait=10):
+                    results.append(aip.chat_with_budget(args, provider, [], 0, 0, 1000, "test"))
+            except aip.AipError as exc:
+                results.append(str(exc))
+        first = threading.Thread(target=attempt)
+        second = threading.Thread(target=attempt)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            first.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                second.start()
+            finally:
+                release.set()
+                first.join(10)
+                if second.ident is not None:
+                    second.join(10)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(len(calls), 1)
+        self.assertIn(0, results)
+        self.assertTrue(any("Daily spend cap" in str(r) for r in results))
+
+    def test_partial_usage_does_not_understate_cost(self):
+        import types
+        provider = types.SimpleNamespace(name="OpenAI",
+            chat=lambda *a: ("ok", {"prompt_tokens": 10}, "stop"))
+        args = types.SimpleNamespace(model="test-model", approve_cost=False,
+                                     max_tokens=100, temperature=None, bot="test")
+        with mock.patch.object(aip, "price_for", return_value=(1, 1000, "test")):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(aip.chat_with_budget(args, provider, [], 10, 1, 1000, "test"), 0)
+        row = json.loads(self.log.read_text().splitlines()[0])
+        self.assertIsNone(row["cost"])
+        self.assertAlmostEqual(aip.today_spend(), row["est_cost"])
+
+
 class TestDocs(unittest.TestCase):
     """AIP-16: what the docs promise matches the code"""
     DOCS = (ROOT / "README.md").read_text() + "\n" + (ROOT / "SKILL.md" if (ROOT / "SKILL.md").exists() else Path("/home/box/agent-data/workflows/ai-api-providers/SKILL.md")).read_text()

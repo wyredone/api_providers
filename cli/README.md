@@ -94,3 +94,7 @@ it by hand), `SKILL_DRAFT.md` (earlier draft of the skill text; the saved skill 
     cd /home/box/shared/ai-providers && python3 -m unittest discover -s tests -v
 Needs no internet and no keys (loopback mock servers, a local git origin, dummy keys, temp files). It never writes the shared
 spend log.
+
+### Concurrent budget checks
+
+Cooperating CLI processes serialize the daily-cap check, chat request, and spend recording using `spend.jsonl.budget.lock` beside the default ledger. Extra log destinations do not change this lock. Calls may wait for another request to finish. If provider usage is incomplete and no reported cost is supplied, the daily cap counts the estimate rather than assuming missing output tokens were zero. This is not a crash-durable reservation system: a process killed before recording spend may leave an unrecorded charge. The GUI and other applications do not yet participate in this CLI lock.

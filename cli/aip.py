@@ -572,13 +572,19 @@ def read_last_byte(fd, size):
 def flock(path, exclusive=True, wait=None):
     """Advisory file lock; wait=None blocks, otherwise polls up to `wait` seconds."""
     try:
-        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o664)
+        try:
+            if is_link_stat(os.lstat(path)):
+                raise AipError("Refused symlink or reparse-point lock file.")
+        except FileNotFoundError:
+            pass
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o664)
     except PermissionError:
         raise AipError("Cannot open the lock file %s (permission denied); run this command as the user that owns the tool folder." % Path(path).name)
     except OSError as e:
         raise AipError("Cannot open the lock file %s (%s)." % (Path(path).name, e.strerror))
     try:
-        with contextlib.suppress(OSError): os.chmod(str(path), 0o664)
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            with contextlib.suppress(OSError): os.fchmod(fd, 0o664)
         lock_fd(fd, exclusive, wait)
         yield
     finally:
@@ -888,6 +894,13 @@ def cmd_chat(a):
 
     tin, pi, po, basis = estimate_parts(pv, a.model, msgs)
     for t in log_targets(): check_log_writable(t)   # fail closed: no record, no call
+    # All cooperating CLI processes use the same budget lock, independently of extra log targets.
+    budget_lock = Path(DEFAULT_LOG).with_name(Path(DEFAULT_LOG).name + ".budget.lock")
+    with flock(budget_lock, wait=max(30, a.timeout * 2)):
+        return chat_with_budget(a, pv, msgs, tin, pi, po, basis)
+
+
+def chat_with_budget(a, pv, msgs, tin, pi, po, basis):
     approved = bool(a.approve_cost)
     explicit = a.max_tokens is not None
     max_tokens = a.max_tokens if explicit else DEFAULT_MAX_TOKENS
@@ -928,7 +941,7 @@ def cmd_chat(a):
             try:
                 pi, po, _ = price_for(pv, a.model, pt or 0)
                 if pi == 0 and po == 0: cost, source = 0.0, "free endpoint"
-                elif pt is not None: cost, source = (pt * pi + (ct or 0) * po) / 1e6, "computed"
+                elif pt is not None and ct is not None: cost, source = (pt * pi + ct * po) / 1e6, "computed"
             except Exception:
                 cost, source = None, "none"
         entry.update(prompt_tokens=pt, completion_tokens=ct, cost=None if cost is None else round(cost, 8), cost_source=source,
