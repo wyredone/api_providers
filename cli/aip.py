@@ -18,6 +18,21 @@ import uuid
 import urllib.error, urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
+import importlib.util
+
+# Load the vendored sibling by absolute path; no installed package required.
+_pricing_spec = importlib.util.spec_from_file_location("aip_pricing", Path(__file__).resolve().with_name("pricing.py"))
+pricing = importlib.util.module_from_spec(_pricing_spec)
+_pricing_spec.loader.exec_module(pricing)
+per_m = pricing.per_m
+real_price = pricing.real_price
+fmt_price = pricing.fmt_price
+parse_or_pricing = pricing.parse_or_pricing
+apply_tiers = pricing.apply_tiers
+catalog_max = pricing.catalog_max
+table_price = pricing.table_price
+input_tokens_upper = pricing.input_tokens_upper
+fit_tokens = pricing.fit_tokens
 
 try:
     import fcntl
@@ -43,15 +58,15 @@ SPEND_LOG = DEFAULT_LOG                       # kept for older callers
 DEFAULT_TIMEOUT = 60          # seconds for a whole request, as in the repo
 MAX_TIMEOUT = 3600
 DEFAULT_DAILY_CAP = 2.00       # USD per Central day across ALL bots (Kevin, Dec 11, 2026); config.json may change it
-DEFAULT_MAX_TOKENS = 1024     # used when --max-tokens is not given; lowered automatically to fit the $0.25 guard
+DEFAULT_MAX_TOKENS = pricing.DEFAULT_MAX_TOKENS     # used when --max-tokens is not given; lowered automatically to fit the $0.25 guard
 MIN_AUTO_TOKENS = 16          # below this the call is refused instead of lowered
 COST_LIMIT = 0.25             # USD; estimated worst-case cost above this needs --approve-cost
 OPENROUTER_LIMIT = 50.0       # USD credit limit on the shared OpenRouter key
 MAX_BODY = 20 * 1024 * 1024   # refuse to read replies bigger than this
 MAX_INPUT_BYTES = 8 * 1024 * 1024   # largest --file / stdin accepted
 MIN_FREE_BYTES = 1024 * 1024  # free disk space required next to the spend log before a call is sent
-MAX_COST_CLAIM = 1000.0       # a reply claiming a larger cost is not believed
-FALLBACK_FLOOR = (30.0, 180.0)  # USD per million tokens (in, out): floor for unknown / variable-price models
+MAX_COST_CLAIM = pricing.MAX_COST_CLAIM       # a reply claiming a larger cost is not believed
+FALLBACK_FLOOR = pricing.FALLBACK_FLOOR  # USD per million tokens (in, out): floor for unknown / variable-price models
 
 # The repo stores keys in the OS keyring, so it defines no env var names; these are ours.
 ENV_OVERRIDES = {"OpenRouter": "OPENROUTER_API_KEY", "OpenAI": "OPENAI_API_KEY",
@@ -64,14 +79,7 @@ ALIASES = {"gemini": "google-gemini", "google": "google-gemini", "googlegemini":
 # Approximate DIRECT-provider prices, USD per million tokens: model -> (in, out, [(min_prompt_tokens, in, out)]).
 # Looked up by exact id (vendor prefix and a trailing date such as -2026-12-01 ignored), never by substring.
 # Anything not listed is priced at the pessimistic unknown price. Checked against vendor pages on 2026-12-11.
-PRICE_TABLE = {
-    "claude-sonnet-5.5": (2.0, 10.0, []),
-    "claude-haiku-5.5": (0.10, 0.50, [(100000, 0.50, 2.50)]),
-    "gpt-6-luna": (0.05, 0.25, []),
-    "gpt-6.1-terra": (0.50, 2.50, []),
-    "gemini-4-hydrogen": (1.5, 7.5, []),
-    "gemini-4-neon": (3.0, 15.0, []),
-}
+PRICE_TABLE = pricing.PRICE_TABLE
 BLOCKED_DIRS = ("/proc", "/sys", "/dev", "/home/box/private-secrets")
 
 
@@ -122,13 +130,7 @@ def validate_base_url(url, label="base URL"):
     return url.rstrip("/")
 
 
-def is_local(url):
-    """True only for the literal loopback names. No *.localhost (DNS may answer for it), no look-alikes."""
-    try:
-        host = (urlparse(url).hostname or "").lower()
-    except ValueError:
-        return False
-    return host in ("localhost", "127.0.0.1", "::1")
+is_local = pricing.is_local
 
 
 def load_config():
@@ -145,12 +147,7 @@ def load_config():
     return {"daily_cap_usd": cap}
 
 
-def is_free_endpoint(name, base):
-    """Kevin's final policy (Dec 11, 2026): ONLY Ollama on a loopback address is free (no cost check). Everything else is priced."""
-    try:
-        return name == "Ollama" and is_local(base)
-    except (ValueError, TypeError):
-        return False
+is_free_endpoint = pricing.is_free_endpoint
 
 
 # ---------------------------------------------------------------- providers
@@ -226,23 +223,10 @@ def error_text(d):
     return one_line(e if e else (d.get("message") or "provider reported an error"))
 
 
-def as_int(v):
-    """Token counts from a reply: a non-negative whole number or None. Never raises."""
-    try:
-        if isinstance(v, bool): return None
-        if isinstance(v, str): v = int(v.strip()) if v.strip().isdigit() and len(v.strip()) < 14 else None
-        if isinstance(v, float): v = int(v) if math.isfinite(v) and v == int(v) else None
-        return v if isinstance(v, int) and 0 <= v <= 10 ** 12 else None
-    except (ValueError, OverflowError, TypeError):
-        return None
+as_int = pricing.as_int
 
 
-def as_cost(v):
-    """A reply-claimed cost: finite, 0..MAX_COST_CLAIM, else None (unknown)."""
-    if isinstance(v, bool) or not isinstance(v, (int, float, str)): return None
-    try: c = float(v)
-    except (ValueError, OverflowError): return None
-    return c if math.isfinite(c) and 0 <= c <= MAX_COST_CLAIM else None
+as_cost = pricing.as_cost
 
 
 class Prov:
@@ -410,118 +394,20 @@ class Prov:
 
 # ---------------------------------------------------------------- prices and cost
 
-def per_m(v):
-    try:
-        x = float(v) * 1e6
-        return x if math.isfinite(x) else None
-    except (TypeError, ValueError, OverflowError): return None
-
-
-def real_price(x):
-    """None for missing/negative (OpenRouter router models use -1 = variable)."""
-    return x if x is not None and x >= 0 and math.isfinite(x) else None
-
-
-def fmt_price(x):
-    if x is None or x < 0: return "variable"
-    return "free" if x == 0 else "$%.3g" % x
-
-
-def parse_or_pricing(pr):
-    """OpenRouter pricing record -> (in_per_M, out_per_M, [(min_prompt_tokens, in, out)]) or None if variable/unreadable."""
-    if not isinstance(pr, dict): return None
-    pi, po = real_price(per_m(pr.get("prompt"))), real_price(per_m(pr.get("completion")))
-    if pi is None or po is None: return None
-    tiers = []
-    ov = pr.get("overrides")
-    for o in ov if isinstance(ov, list) else []:
-        if not isinstance(o, dict): continue
-        mn = as_int(o.get("min_prompt_tokens")) or 0
-        ti, to = real_price(per_m(o.get("prompt"))), real_price(per_m(o.get("completion")))
-        tiers.append((mn, pi if ti is None else ti, po if to is None else to))
-    return pi, po, tiers
-
-
-def apply_tiers(pi, po, tiers, tin):
-    """Context-tier pricing: any tier whose threshold the prompt reaches may apply; charge the dearest."""
-    for mn, ti, to in tiers:
-        if tin >= mn: pi, po = max(pi, ti), max(po, to)
-    return pi, po
-
-
-def catalog_max(cat):
-    """Highest in/out price (including tiers) anywhere in a live catalog, never below FALLBACK_FLOOR."""
-    mi, mo = FALLBACK_FLOOR
-    for m in cat or []:
-        r = parse_or_pricing(m.get("pricing") if isinstance(m, dict) else None)
-        if not r: continue
-        for i, o in [(r[0], r[1])] + [(t[1], t[2]) for t in r[2]]:
-            mi, mo = max(mi, i), max(mo, o)
-    return mi, mo
-
-
-_DATE_SUFFIX = re.compile(r"^-?(\d{4}-\d{2}-\d{2}|\d{8})$")
-
-
-def table_price(model):
-    """Exact id match (vendor prefix and a trailing date allowed). A variant such as gpt-6-luna-ultra is NOT matched."""
-    m = model.lower().split("/")[-1].strip()
-    for k, v in PRICE_TABLE.items():
-        if m == k or (m.startswith(k) and _DATE_SUFFIX.match(m[len(k):])): return v
-    return None
-
-
 def price_for(pv, model, tin=0):
-    """(in_per_M, out_per_M, basis) for the estimate and for computed costs. Tier prices apply for a prompt of `tin` tokens."""
-    if is_free_endpoint(pv.name, pv.base):
-        return 0.0, 0.0, "free local endpoint (Ollama on loopback)"
-    cat = None
-    if pv.name == "OpenRouter":
-        cat = pv.catalog()
-        for r in cat or []:
-            if isinstance(r, dict) and r.get("id") == model:
-                parsed = parse_or_pricing(r.get("pricing"))
-                if parsed:
-                    pi, po = apply_tiers(parsed[0], parsed[1], parsed[2], tin)
-                    return pi, po, "live OpenRouter price" + (" (context tier)" if (pi, po) != parsed[:2] else "")
-                break
-    else:
-        t = table_price(model)
-        if t:
-            pi, po = apply_tiers(t[0], t[1], t[2], tin)
-            return pi, po, "price table (approximate)" + (" (context tier)" if (pi, po) != t[:2] else "")
-    pi, po = catalog_max(cat)
-    return pi, po, "unknown or variable price; pessimistic $%g/$%g per M" % (pi, po)
-
-
-def input_tokens_upper(messages):
-    """Pessimistic input token count: 1 token per 3 ASCII chars, 1 token per UTF-8 byte of everything else (emoji, CJK, marks)."""
-    total = 0
-    for m in messages:
-        s = m["content"]
-        ascii_n = len(s.encode("ascii", "ignore"))
-        total += math.ceil(ascii_n / 3) + (len(s.encode("utf-8", "surrogatepass")) - ascii_n) + 16
-    return total
+    catalog = pv.catalog() if pv.name == "OpenRouter" else None
+    return pricing.price_for(pv.name, pv.base, model, tin, catalog)
 
 
 def estimate_parts(pv, model, messages):
-    """(input tokens, in price per M, out price per M, basis) at the tier price that input reaches."""
     tin = input_tokens_upper(messages)
     pi, po, basis = price_for(pv, model, tin)
     return tin, pi, po, basis
 
 
 def estimate_cost(pv, model, messages, max_tokens):
-    """Worst case: pessimistic input tokens plus the full max_tokens produced, at the tier price that input reaches."""
     tin, pi, po, basis = estimate_parts(pv, model, messages)
     return (tin * pi + max_tokens * po) / 1e6, tin, basis
-
-
-def fit_tokens(tin, pi, po, budget):
-    """Largest output size (capped at the default) whose worst case stays within `budget` dollars; 0 if none fits."""
-    if po <= 0: return DEFAULT_MAX_TOKENS
-    room = budget - tin * pi / 1e6
-    return max(0, min(DEFAULT_MAX_TOKENS, int(room * 1e6 / po))) if room > 0 else 0
 
 
 # ---------------------------------------------------------------- time and spend log

@@ -33,7 +33,7 @@ Provider list, base URLs and protocols are vendored from Kevin's repo https://gi
   `spend.jsonl` (a row with an unknown cost counts at its worst-case estimate). If today's total plus the estimate for the call would
   go over the cap, the call is refused with one `aip: error:` line and nothing is sent, even with `--approve-cost`. The amount
   is `daily_cap_usd` in `config.json` (missing or invalid means 2.00). The day resets at midnight America/Chicago. Free Ollama calls are
-  not blocked. Two bots calling at the same instant can each pass the check, so the cap can be overshot by the calls in flight.
+  not blocked. Concurrent upgraded CLI calls reserve their estimates transactionally before sending.
   `aip.py spend` shows how much of the cap is used.
 - Every sent call is recorded in the shared spend log `spend.jsonl` (time, bot, provider, model, tokens, cost, status; never
   prompts or keys). Before sending, the tool checks that the log is a writable file with disk room and refuses otherwise.
@@ -98,3 +98,7 @@ spend log.
 ### Persistent budget reservations
 
 The CLI uses the standard-library SQLite database `spend.jsonl.budget.sqlite3` beside the shared default ledger. A short BEGIN IMMEDIATE transaction checks the daily cap and commits a unique reservation before sending each chat. The network call runs outside the transaction, allowing parallel calls within the available budget. Settlement records the reported or computed cost, or retains the estimate if usage is unknown. Interrupted requests retain their estimate for their original budget day. The JSONL ledger remains for reporting; matching reservation IDs prevent double counting. If JSONL writing fails, the SQLite charge remains accounted for. Keep the database and its journal files with the ledger; do not delete them to reset spending. Upgrade all cooperating CLI processes together. Older CLI versions and the GUI do not participate in this reservation protocol. Estimates are not provider-enforced maximum charges.
+
+### Shared pricing policy
+
+Deploy `pricing.py` alongside `aip.py`; it is a vendored copy of `src/api_providers/pricing.py` and requires only the standard library. The installed package exposes the same pure functions via `api_providers.pricing`. Rates are inherited approximate configuration; no new price verification is implied. Update both copies together; regression tests check exact parity. The CLI still owns its network catalog retrieval and budget authorization.

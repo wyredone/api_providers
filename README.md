@@ -291,3 +291,7 @@ not a successful chat turn. Successful `RequestResult.parsed_output` contains th
 parsed value (JSON null is represented by None). Policies are per-request, not
 persisted preferences. No automatic repair, paid retry, or remote schema reference
 fetching occurs. Direct AIClient calls and the standalone CLI remain unchanged.
+
+### Shared pricing API
+
+`from api_providers import pricing` exposes offline `price_for(provider, base, model, tin=0, catalog=None)`, `estimate_cost(provider, base, model, messages, max_tokens, catalog=None)`, and `calculate_cost(provider, base, model, usage, catalog=None)`. USD rates per million tokens are approximate inherited policy, with optional caller-supplied OpenRouter catalog data. This API does not send requests, fetch live prices, or enforce a spending cap. The standalone CLI vendors an identical module; GUI budget integration is separate.

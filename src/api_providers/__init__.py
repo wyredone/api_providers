@@ -3,10 +3,11 @@ from .client import AIClient
 from .storage import SettingsStore, KeyringSecrets
 from .types import AIError, AIResponse, ModelInfo, StreamEvent, ConnectionResult
 from .providers import register_provider
+from . import pricing
 
 __version__ = "2.0.0"
 __all__ = ["AIClient", "SettingsStore", "KeyringSecrets", "AIError", "AIResponse", "ModelInfo",
-           "StreamEvent", "ConnectionResult", "register_provider", "ProviderSettingsPanel", "open_settings"]
+           "StreamEvent", "ConnectionResult", "register_provider", "pricing", "ProviderSettingsPanel", "open_settings"]
 
 
 def __getattr__(name):
