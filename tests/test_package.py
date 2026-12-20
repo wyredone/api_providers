@@ -333,7 +333,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(self.store.migrate_legacy(legacy), 0)
 
     def test_auth_headers_redacted_in_legacy_log(self):
-        from api_providers.legacy.debug_logger import DebugLogger
+        from archive.legacy_v1.debug_logger import DebugLogger
         logger = DebugLogger.__new__(DebugLogger)
         logger.logs, logger.max_logs = [], 100
         logger._write_to_file = Mock()

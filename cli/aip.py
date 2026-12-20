@@ -10,7 +10,7 @@ Every chat call is cost-estimated first (refused over $0.25 unless --approve-cos
 logged to a shared spend log (no prompts, no keys); see the `spend` command.
 """
 import argparse, ast, contextlib, datetime, errno, json, math, os, re, shutil, signal, stat, subprocess, sys
-import tempfile, threading, time
+import ipaddress, tempfile, threading, time
 import socket
 import posixpath
 import sqlite3
@@ -133,6 +133,17 @@ def validate_base_url(url, label="base URL"):
 is_local = pricing.is_local
 
 
+def is_loopback_host(host):
+    """Same rule as the package's providers.is_loopback_host: localhost or a loopback IP literal, no DNS."""
+    host = (host or "").strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def load_config():
     """config.json: {"daily_cap_usd": 2.0}. Missing, damaged or out-of-range values mean the default cap of $2.00."""
     cap = DEFAULT_DAILY_CAP
@@ -238,6 +249,9 @@ class Prov:
         if not base:
             raise AipError("%s has no base URL; set %s" % (self.name, baseenv(self.name)))
         base = validate_base_url(base, "%s base URL (%s)" % (self.name, baseenv(self.name)))
+        if self.key and urlparse(base).scheme == "http" and not is_loopback_host(urlparse(base).hostname):
+            raise AipError("%s: a key is only sent over HTTPS or to this computer (localhost); use an https:// %s."
+                           % (self.name, baseenv(self.name)))
         if self.kind == "anthropic" and not base.endswith("/v1"): base += "/v1"
         if self.kind == "ollama" and not base.endswith("/api"): base += "/api"
         self.base = base
@@ -945,6 +959,18 @@ def parse_repo(src):
     return defaults, special
 
 
+def defs_from_source(src):
+    """Provider list (as stored in providers.json) built from the text of the repo's providers.py, without running it."""
+    defaults, special = parse_repo(src)
+    provs = []
+    for name, url in defaults.items():
+        if url: validate_base_url(url, "repo base URL for %s" % clean(name))
+        cls = special.get(name.replace(" ", ""), "")
+        proto = {"AnthropicAdapter": "anthropic", "OllamaAdapter": "ollama"}.get(cls, "openai")
+        provs.append({"name": name, "base_url": url, "protocol": proto, "env_var": envname(name)})
+    return provs
+
+
 def diff_defs(old, new):
     """Human-readable changes between two provider lists; empty list = no change."""
     o = {p["name"]: p for p in old}
@@ -1061,13 +1087,7 @@ def cmd_refresh(a):
             raise AipError("providers.py not found in the repo clone.")
         except (OSError, UnicodeDecodeError):
             raise AipError("providers.py in the clone is unreadable.")
-        defaults, special = parse_repo(src)
-        provs = []
-        for name, url in defaults.items():
-            if url: validate_base_url(url, "repo base URL for %s" % clean(name))
-            cls = special.get(name.replace(" ", ""), "")
-            proto = {"AnthropicAdapter": "anthropic", "OllamaAdapter": "ollama"}.get(cls, "openai")
-            provs.append({"name": name, "base_url": url, "protocol": proto, "env_var": envname(name)})
+        provs = defs_from_source(src)
         baseline, damaged = None, False
         for path in (DEFS, LASTGOOD):
             try: baseline = read_defs(path); break
