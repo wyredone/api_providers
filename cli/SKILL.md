@@ -15,8 +15,10 @@ https://github.com/wyredone/api_providers (vendored in `providers.json`, with th
 
 ## Commands
 - `aip.py providers`: each provider, protocol, env var name, and whether the key is `set` / `not set` (values never shown).
-- `aip.py models <provider> [--filter text] [--limit N] [--sort-price] [--json] [--timeout S]`: live model list. For OpenRouter it
-  shows context length and price per million tokens (in/out); `--sort-price` lists free and cheapest first, "variable"-price routers last.
+- `aip.py models <provider> [--category KIND] [--filter text] [--limit N] [--sort-price] [--json] [--timeout S]`: live model list,
+  with each model's kind (chat, image, video, audio, embedding, other). `--category image` (or `--type`) keeps one kind; `--json`
+  adds `aip_category` to each record. For OpenRouter it lists every output type and shows context length and price per million
+  tokens (in/out); `--sort-price` lists free and cheapest first, "variable"-price routers last.
 - `aip.py chat <provider> <model> "prompt"` (or `--file path` INSTEAD of a prompt argument, or pipe stdin). Options: `--system "..."` / `--system-file`
   (one of them), `--max-tokens N` (default 1024, lowered automatically to fit the $0.25 guard when you don't give it), `--temperature X`, `--timeout S` (default 60, a deadline for the whole request),
   `--bot NAME` (who is spending; or set `AIP_BOT`), `--approve-cost` (see Cost rules). Reply goes to stdout; the `[estimate]`
@@ -35,6 +37,7 @@ https://github.com/wyredone/api_providers (vendored in `providers.json`, with th
 
 Examples:
     aip.py models openrouter --filter claude
+    aip.py models openrouter --category image --sort-price
     aip.py chat openrouter minimax/minimax-m4 --file /tmp/diff.txt --system "Review this diff for bugs" --max-tokens 800 --bot kody
 
 ## Keys (never print them)

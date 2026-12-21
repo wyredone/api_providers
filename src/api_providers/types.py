@@ -1,6 +1,7 @@
 """Toolkit-independent public data types."""
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
+from .categories import model_category
 
 
 class AIError(Exception):
@@ -16,6 +17,11 @@ class ModelInfo:
     id: str
     name: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def category(self) -> str:
+        """chat, image, video, audio, embedding or other; see api_providers.categories."""
+        return model_category(self.id, self.metadata)
 
 
 @dataclass(frozen=True)

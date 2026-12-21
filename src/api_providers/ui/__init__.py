@@ -3,6 +3,7 @@ import queue
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+from .. import categories
 from ..client import AIClient
 from ..providers import DEFAULTS, REGISTRY
 
@@ -20,6 +21,8 @@ class ProviderSettingsPanel(ttk.Frame):
         self.url = tk.StringVar(self, value=DEFAULTS["OpenRouter"])
         self.key = tk.StringVar(self)
         self.model = tk.StringVar(self)
+        self.category = tk.StringVar(self, value=categories.label(categories.ALL))
+        self.models = []
         self.status = tk.StringVar(self, value="Shared credentials; model selection applies to this app.")
         self.profile_box = self._row(0, "Profile name", self.profile, combo=True)
         self.provider_box = self._row(1, "Provider", self.provider, combo=True, values=list(REGISTRY))
@@ -27,11 +30,13 @@ class ProviderSettingsPanel(ttk.Frame):
         self._row(2, "Base URL", self.url)
         self.key_entry = self._row(3, "API key", self.key)
         self.key_entry.configure(show="*")
-        self.model_box = self._row(4, "Model for this app", self.model, combo=True)
+        self.category_box = self._row(4, "Model type", self.category, combo=True, values=category_labels())
+        self.category_box.configure(state="readonly")
+        self.model_box = self._row(5, "Model for this app", self.model, combo=True)
         ttk.Label(self, text="Leave the key blank to keep a saved credential. Local servers may need no key.",
-                  wraplength=500).grid(row=5, column=0, columnspan=2, sticky="w", pady=5)
+                  wraplength=500).grid(row=6, column=0, columnspan=2, sticky="w", pady=5)
         buttons = ttk.Frame(self)
-        buttons.grid(row=6, column=0, columnspan=2, sticky="ew", pady=8)
+        buttons.grid(row=7, column=0, columnspan=2, sticky="ew", pady=8)
         self.actions = []
         for label, action in (("Save", self.save), ("Fetch models", self.fetch_models),
                               ("Test", self.test), ("Import", self.import_settings),
@@ -40,10 +45,11 @@ class ProviderSettingsPanel(ttk.Frame):
             button = ttk.Button(buttons, text=label, command=action)
             button.pack(side="left", padx=2)
             self.actions.append(button)
-        ttk.Label(self, textvariable=self.status, wraplength=560).grid(row=7, column=0, columnspan=2, sticky="w")
+        ttk.Label(self, textvariable=self.status, wraplength=560).grid(row=8, column=0, columnspan=2, sticky="w")
         self.columnconfigure(1, weight=1)
         self.profile_box.bind("<<ComboboxSelected>>", self.load)
         self.provider_box.bind("<<ComboboxSelected>>", self.change_provider)
+        self.category_box.bind("<<ComboboxSelected>>", self.filter_models)
         self.refresh()
         self.after_id = self.after(50, self.poll)
         self.bind("<Destroy>", self.destroyed, add=True)
@@ -75,13 +81,13 @@ class ProviderSettingsPanel(ttk.Frame):
             prefs = self.client.store.app_preferences(self.client.app_id)
             self.model.set(prefs.get("model", profile.get("model", "")) if prefs.get("profile") == self.profile.get() else profile.get("model", ""))
             self.key.set("")
-            self.model_box.configure(values=())
+            self.set_models([])
 
     def change_provider(self, event=None):
         self.url.set(DEFAULTS[self.provider.get()])
         self.key.set("")
         self.model.set("")
-        self.model_box.configure(values=())
+        self.set_models([])
 
     def save(self):
         try:
@@ -124,7 +130,7 @@ class ProviderSettingsPanel(ttk.Frame):
         self.profile.set("")
         self.key.set("")
         self.model.set("")
-        self.model_box.configure(values=())
+        self.set_models([])
         self.profile_box.configure(values=list(self.client.store.list_profiles()))
         self.status.set("Deleted profile " + name + " and its saved key.")
         if self.on_saved:
@@ -149,10 +155,26 @@ class ProviderSettingsPanel(ttk.Frame):
             name = self.profile.get()
             self.run_job(lambda: self.client.list_models(name), self.models_ready)
 
-    def models_ready(self, models):
-        ids = [model.id for model in models]
+    def set_models(self, models):
+        self.models = list(models)
+        self.filter_models()
+
+    def filter_models(self, event=None):
+        """Show only the fetched models of the chosen type; a typed model ID is never cleared."""
+        wanted = category_from_label(self.category.get())
+        ids = [m.id for m in self.models if categories.matches(m.category, wanted)]
         self.model_box.configure(values=ids)
-        self.status.set("Found %s models. Select one and save." % len(ids))
+        return ids
+
+    def models_ready(self, models):
+        self.models = list(models)
+        shown = self.filter_models()
+        wanted = category_from_label(self.category.get())
+        if wanted == categories.ALL:
+            self.status.set("Found %s models. Select one and save." % len(self.models))
+        else:
+            self.status.set("Found %s models; showing %s (%s). Select one and save."
+                            % (len(self.models), len(shown), categories.label(wanted)))
 
     def test(self):
         if self.save():
@@ -209,6 +231,19 @@ class ProviderSettingsPanel(ttk.Frame):
             if self.after_id:
                 self.after_cancel(self.after_id)
                 self.after_id = None
+
+
+def category_labels():
+    """Combobox choices: "All types" then one label per category."""
+    return [categories.label(c) for c in (categories.ALL,) + categories.CATEGORIES]
+
+
+def category_from_label(text):
+    """Category for a combobox label; anything unrecognised shows all models."""
+    try:
+        return categories.parse_category(text)
+    except ValueError:
+        return categories.ALL
 
 
 def open_settings(parent, client=None, on_saved=None):

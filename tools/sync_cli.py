@@ -1,11 +1,12 @@
 """Keep the standalone CLI's copies in step with the package (single source: src/api_providers).
 
-The CLI in cli/ runs on its own with only the Python standard library, so it carries two copies:
+The CLI in cli/ runs on its own with only the Python standard library, so it carries these copies:
   cli/pricing.py      byte-for-byte copy of src/api_providers/pricing.py
+  cli/categories.py   byte-for-byte copy of src/api_providers/categories.py
   cli/providers.json  provider list built from src/api_providers/providers.py (same rules as `aip.py refresh`)
 
     python tools/sync_cli.py           check only; exit 1 and list what is out of date
-    python tools/sync_cli.py --write   copy pricing.py and rebuild the provider lists
+    python tools/sync_cli.py --write   copy pricing.py and categories.py and rebuild the provider lists
 
 Edit the package, never the copies. The test suite runs the check, so CI fails when they drift.
 """
@@ -18,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "api_providers"
 CLI = ROOT / "cli"
+COPIES = ("pricing.py", "categories.py")  # standard-library modules the CLI carries unchanged
 
 
 def _load_aip():
@@ -37,8 +39,10 @@ def expected_providers():
 
 def problems():
     found = []
-    if (CLI / "pricing.py").read_bytes() != (SRC / "pricing.py").read_bytes():
-        found.append("cli/pricing.py differs from src/api_providers/pricing.py")
+    for name in COPIES:
+        copy = CLI / name
+        if not copy.is_file() or copy.read_bytes() != (SRC / name).read_bytes():
+            found.append("cli/%s differs from src/api_providers/%s" % (name, name))
     want = expected_providers()
     for name in ("providers.json", "providers.lastgood.json"):
         try:
@@ -52,7 +56,8 @@ def problems():
 
 
 def write():
-    (CLI / "pricing.py").write_bytes((SRC / "pricing.py").read_bytes())
+    for name in COPIES:
+        (CLI / name).write_bytes((SRC / name).read_bytes())
     want = expected_providers()
     for name in ("providers.json", "providers.lastgood.json"):
         path = CLI / name

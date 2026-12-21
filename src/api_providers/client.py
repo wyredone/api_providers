@@ -1,6 +1,7 @@
 """Public AI client with app-specific profile resolution."""
 import time
 import warnings
+from .categories import ALL, parse_category
 from .context import USE_CONFIGURED_LIMIT, ContextTrimWarning, configured_limit, plan_context
 from .providers import DEFAULTS, REGISTRY
 from .storage import SettingsStore
@@ -38,12 +39,19 @@ class AIClient:
                                      api_key=config["api_key"], timeout=self.timeout, session=self.session)
         return adapter, selected, prefs
 
-    def list_models(self, profile=None):
+    def list_models(self, profile=None, category=None):
+        """Models for a profile. category ("chat", "image", "video", "audio", "embedding", "other"
+        or "all") keeps only that kind; see api_providers.categories for how kinds are decided."""
+        try:
+            wanted = parse_category(category)
+        except ValueError as exc:
+            raise AIError(str(exc), "configuration") from exc
         adapter, _, _ = self._resolve(profile)
         try:
-            return adapter.list_models()
+            models = adapter.list_models()
         finally:
             adapter.close()
+        return models if wanted == ALL else [m for m in models if m.category == wanted]
 
     def test_connection(self, profile=None):
         started = time.monotonic()
