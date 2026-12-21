@@ -16,6 +16,8 @@ Provider list, base URLs and protocols are vendored from Kevin's repo https://gi
 - Redirects are never followed, so a key is never forwarded to another host. Proxy environment variables are ignored for
   loopback addresses.
 - Base URLs (including `<NAME>_BASE_URL` overrides) must be HTTP(S) with a host and no credentials, query or fragment.
+  A key is only sent over HTTPS or to this computer (`localhost`, `127.x.x.x`, `::1`); a key with an `http://` URL
+  for another machine is refused before anything is sent.
 - A reply that carries an error (even with HTTP 200), has no choices/content, or is an empty answer is a failure: exit 1.
 - Before every `chat` call the worst-case cost is estimated: input is counted pessimistically for typical text (1 token per 3 ASCII
   characters, 1 token per UTF-8 byte for everything else, so emoji and CJK are not undercounted; dense ASCII such as hex or base64 can
@@ -98,6 +100,12 @@ spend log.
 ### Persistent budget reservations
 
 The CLI uses the standard-library SQLite database `spend.jsonl.budget.sqlite3` beside the shared default ledger. A short BEGIN IMMEDIATE transaction checks the daily cap and commits a unique reservation before sending each chat. The network call runs outside the transaction, allowing parallel calls within the available budget. Settlement records the reported or computed cost, or retains the estimate if usage is unknown. Interrupted requests retain their estimate for their original budget day. The JSONL ledger remains for reporting; matching reservation IDs prevent double counting. If JSONL writing fails, the SQLite charge remains accounted for. Keep the database and its journal files with the ledger; do not delete them to reset spending. Upgrade all cooperating CLI processes together. Older CLI versions and the GUI do not participate in this reservation protocol. Estimates are not provider-enforced maximum charges.
+
+### Copies kept in step with the package
+
+In this repository `pricing.py`, `providers.json` and `providers.lastgood.json` are copies of the package
+(`src/api_providers/pricing.py` and the provider table in `src/api_providers/providers.py`). Edit the package, then run
+`python tools/sync_cli.py --write` from the repository root; the test suite fails if they drift.
 
 ### Shared pricing policy
 

@@ -17,7 +17,9 @@ else:
     from api_providers.types import AIError, AIResponse, ModelInfo, StreamEvent, ConnectionResult
     from api_providers.providers import register_provider
 
-    __version__ = "2.0.0"
+    # Single source of truth: the package's own __init__.py.
+    import re as _re
+    __version__ = _re.search(r'^__version__ = "([^"]+)"', (Path(__path__[0]) / "__init__.py").read_text(encoding="utf-8"), _re.M).group(1)
 
     def __getattr__(name):
         if name in ("ProviderSettingsPanel", "open_settings"):

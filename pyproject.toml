@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "api-providers"
-version = "2.0.0"
+dynamic = ["version"]
 description = "Reusable AI provider engine and embeddable Tkinter settings"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -15,6 +15,9 @@ api-providers = "api_providers.manager:main"
 
 [project.gui-scripts]
 api-providers-gui = "api_providers.manager:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "api_providers.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

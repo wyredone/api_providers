@@ -1,4 +1,5 @@
 """Provider protocol adapters. No global clients, logging, or automatic retries."""
+import ipaddress
 import json
 from urllib.parse import urlparse
 import requests
@@ -13,6 +14,17 @@ DEFAULTS = {
     "Strata": "http://127.0.0.1:8080/v1",
     "Custom": "",
 }
+
+
+def is_loopback_host(host):
+    """True for localhost and loopback IP literals (127.0.0.0/8, ::1). No DNS lookups."""
+    host = (host or "").strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _object(value):
@@ -69,6 +81,10 @@ class Adapter:
         parsed = urlparse(base_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.query or parsed.fragment or parsed.username:
             raise AIError("Enter a valid HTTP(S) base URL without credentials or query parameters.", "configuration")
+        if api_key and parsed.scheme == "http" and not is_loopback_host(parsed.hostname):
+            # A key sent over plain HTTP to another machine can be read on the network.
+            raise AIError("An API key can only be sent over HTTPS, or over HTTP to this computer "
+                          "(localhost). Use an https:// base URL or remove the key.", "configuration")
         if not 0 < timeout <= 3600:
             raise AIError("Timeout must be between 0 and 3600 seconds.", "configuration")
         self.provider, self.base_url, self.api_key = provider, base_url.rstrip("/"), api_key

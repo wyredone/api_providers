@@ -28,6 +28,16 @@ class KeyringSecrets:
         except Exception as exc:
             raise AIError("Cannot save credential to the OS credential store.", "credentials") from exc
 
+    def delete(self, name):
+        import keyring
+        from keyring.errors import PasswordDeleteError
+        try:
+            keyring.delete_password(self.service, name)
+        except PasswordDeleteError:
+            pass  # Already absent: nothing to remove.
+        except Exception as exc:
+            raise AIError("Cannot remove credential from the OS credential store.", "credentials") from exc
+
 
 class SettingsStore:
     def __init__(self, path: Optional[Path] = None, secrets=None):
@@ -88,6 +98,17 @@ class SettingsStore:
     def save_profile(self, name, provider, base_url, api_key=None, model=""):
         if not name.strip():
             raise AIError("Profile name is required.", "configuration")
+        if api_key:
+            from urllib.parse import urlparse
+            from .providers import is_loopback_host
+            try:
+                parsed = urlparse(base_url)
+                insecure = parsed.scheme == "http" and not is_loopback_host(parsed.hostname)
+            except ValueError:
+                insecure = False  # Malformed URLs are rejected when the profile is used.
+            if insecure:
+                raise AIError("An API key can only be sent over HTTPS, or over HTTP to this computer "
+                              "(localhost). Use an https:// base URL or remove the key.", "configuration")
         with self.lock:
             data = self._read()
             old = data["profiles"].get(name, {})
@@ -99,6 +120,36 @@ class SettingsStore:
             data["profiles"][name] = {"provider": provider, "base_url": base_url.rstrip("/"),
                                       "model": model, "credential_ref": ref,
                                       "has_key": bool(api_key) if api_key is not None else old.get("has_key", False)}
+            self._write(data)
+
+    def delete_profile(self, name):
+        """Remove a profile, its stored credential and any app preferences that point at it.
+
+        The credential is removed first; if that fails nothing else changes. A credential still
+        referenced by another profile is kept.
+        """
+        with self.lock:
+            data = self._read()
+            profile = data["profiles"].get(name)
+            if profile is None:
+                raise AIError("Selected profile does not exist.", "configuration")
+            ref = profile["credential_ref"]
+            shared = any(other.get("credential_ref") == ref for other_name, other in data["profiles"].items() if other_name != name)
+            if not shared:
+                remove = getattr(self.secrets, "delete", None)
+                if remove is None:
+                    raise AIError("This credential store cannot remove credentials; profile kept.", "credentials")
+                remove(ref)
+            del data["profiles"][name]
+            for prefs in data["apps"].values():
+                if prefs.get("profile") == name:
+                    prefs.pop("profile", None)
+                    prefs.pop("model", None)
+                limits = prefs.get("context_limits")
+                if isinstance(limits, dict):
+                    limits.pop(name, None)
+                    if not limits:
+                        prefs.pop("context_limits", None)
             self._write(data)
 
     def load_profile(self, name):
@@ -196,7 +247,7 @@ class SettingsStore:
 
     def migrate_legacy(self, path=None):
         """Explicit migration; keep the original file, never run during import."""
-        from .legacy.encryption import decrypt_key
+        from .legacy_import import decrypt_key
         legacy = Path(path) if path else self.path.parent / "providers.json"
         try:
             data = json.loads(legacy.read_text(encoding="utf-8"))

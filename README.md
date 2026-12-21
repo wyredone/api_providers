@@ -36,6 +36,7 @@ Public API:
 | `ProviderSettingsPanel(parent, client, on_saved=None)` | Embeddable `ttk.Frame`; host owns layout, theme and event loop |
 | `open_settings(parent, client, on_saved=None)` | Opens a `Toplevel`; no additional root or nested mainloop |
 | `SettingsStore(path=None, secrets=None)` | Shared profiles and isolated app preferences |
+| `store.delete_profile(name)` | Removes a profile, its saved key and any app selections that use it |
 | `register_provider(name, adapter_class, default_url="")` | Explicit adapter extension hook |
 
 Generation accepts `profile`, `model`, `temperature`, and `max_tokens` overrides.
@@ -244,10 +245,12 @@ fails, earlier migrated profiles remain; repeat after correcting the problem.
 The standalone manager remembers the old default provider; each host app still
 chooses its own profile. Existing legacy backups are not v2 imports.
 
-The former multi-file GUI is archived under `api_providers.legacy` and can be
-opened with `python -m api_providers --legacy`. It does not write v2 profiles and
-is not the recommended host integration. Its request logger redacts credential
-headers; legacy key writes now require successful Windows DPAPI encryption.
+The former multi-file GUI is no longer part of the installed package. It lives in
+`archive/legacy_v1` and opens from the repository folder with
+`python -m archive.legacy_v1` (`python -m api_providers --legacy` now prints that
+command). It does not write v2 profiles and is not the recommended host
+integration. Migration of v1 settings stays in the package
+(`api_providers.legacy_import`), so **Migrate old settings** still works.
 The former duplicate monolithic application is replaced by a compatibility
 launcher. `main.py` remains supported after installation.
 
@@ -295,3 +298,31 @@ fetching occurs. Direct AIClient calls and the standalone CLI remain unchanged.
 ### Shared pricing API
 
 `from api_providers import pricing` exposes offline `price_for(provider, base, model, tin=0, catalog=None)`, `estimate_cost(provider, base, model, messages, max_tokens, catalog=None)`, and `calculate_cost(provider, base, model, usage, catalog=None)`. USD rates per million tokens are approximate inherited policy, with optional caller-supplied OpenRouter catalog data. This API does not send requests, fetch live prices, or enforce a spending cap. The standalone CLI vendors an identical module; GUI budget integration is separate.
+
+## Profiles, keys and plain HTTP
+
+**Delete** in the settings panel (or `store.delete_profile(name)`) removes the
+profile, its key from the OS credential store, and the profile/model choice of
+every app that used it. Other app preferences are kept. If the key cannot be
+removed, nothing is changed. A custom secret backend needs a `delete(name)`
+method for this to work.
+
+An API key is only sent over HTTPS, or over plain HTTP to this computer
+(`localhost`, `127.x.x.x`, `::1`). Saving a key with an `http://` URL for another
+machine is refused, and an older profile like that fails before anything is sent.
+Local servers on another machine without a key (for example Ollama on the LAN)
+still work over HTTP.
+
+## Maintenance tools
+
+- `python tools/live_check.py` lists models for every saved profile using the
+  keys already saved (free). Add `--generate` to send one short request (up to 32
+  output tokens) per profile; each may be billed a fraction of a cent. Results go
+  to `live_check_results.json`, which never contains keys. Use `--profile NAME`
+  to check one profile and `--model ID` to override the saved model.
+- `python tools/sync_cli.py` checks that the standalone CLI's copies
+  (`cli/pricing.py`, `cli/providers.json`, `cli/providers.lastgood.json`) match
+  the package; `--write` updates them. The test suite runs this check. Edit the
+  package, not the copies.
+- The version lives only in `src/api_providers/__init__.py`; `pyproject.toml`
+  and the `api_providers.py` launcher read it from there.
