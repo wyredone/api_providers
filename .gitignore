@@ -7,3 +7,15 @@ dist/
 *.log
 providers.json
 nppBackup/
+# ai-api-providers CLI (cli/): runtime files that must never be committed
+!cli/providers.json
+cli/providers.previous.json
+cli/spend.jsonl
+cli/repo/
+cli/repo.old-*/
+cli/repo.new.*/
+cli/.refresh.lock
+cli/backup-*/
+
+cli/spend.jsonl.budget.lock
+cli/spend.jsonl.budget.sqlite3*

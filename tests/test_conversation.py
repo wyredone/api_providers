@@ -43,7 +43,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(loaded.messages, chat.messages)
         self.assertEqual(loaded.id, chat.id)
         self.assertEqual(loaded.title, "Résumé 🔑")
-        self.assertNotIn("api_key", self.path.read_text())
+        self.assertNotIn("api_key", self.path.read_text(encoding="utf-8"))
 
     def test_clear_preserves_identity(self):
         chat = Conversation()
@@ -64,7 +64,7 @@ class ConversationTests(unittest.TestCase):
     def test_incomplete_saved_chat_rejected(self):
         chat = Conversation()
         chat.save(self.path)
-        data = json.loads(self.path.read_text())
+        data = json.loads(self.path.read_text(encoding="utf-8"))
         data["messages"] = [{"role": "user", "content": "unfinished"}]
         self.path.write_text(json.dumps(data))
         with self.assertRaises(AIError):

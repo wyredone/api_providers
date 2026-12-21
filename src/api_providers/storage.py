@@ -28,6 +28,16 @@ class KeyringSecrets:
         except Exception as exc:
             raise AIError("Cannot save credential to the OS credential store.", "credentials") from exc
 
+    def delete(self, name):
+        import keyring
+        from keyring.errors import PasswordDeleteError
+        try:
+            keyring.delete_password(self.service, name)
+        except PasswordDeleteError:
+            pass  # Already absent: nothing to remove.
+        except Exception as exc:
+            raise AIError("Cannot remove credential from the OS credential store.", "credentials") from exc
+
 
 class SettingsStore:
     def __init__(self, path: Optional[Path] = None, secrets=None):
@@ -41,11 +51,33 @@ class SettingsStore:
             return {"version": 2, "profiles": {}, "apps": {}}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            if data.get("version") != 2 or not isinstance(data.get("profiles"), dict) or not isinstance(data.get("apps"), dict):
+            if not isinstance(data, dict) or data.get("version") != 2 or not isinstance(data.get("profiles"), dict) or not isinstance(data.get("apps"), dict):
                 raise ValueError("Invalid settings schema")
+            for name, profile in data["profiles"].items():
+                if (not name.strip() or not isinstance(profile, dict)
+                        or not all(isinstance(profile.get(k), str) for k in ("provider", "base_url", "model", "credential_ref"))
+                        or not profile["credential_ref"]
+                        or not isinstance(profile.get("has_key"), bool)):
+                    raise ValueError("Invalid profile schema")
+            for prefs in data["apps"].values():
+                self._validate_preferences(prefs)
             return data
-        except (ValueError, OSError) as exc:
+        except (ValueError, TypeError, OverflowError, OSError, AIError) as exc:
             raise AIError("Settings could not be read; existing file was preserved.", "configuration") from exc
+
+    @staticmethod
+    def _validate_preferences(prefs):
+        from .execution import RequestOptions
+        from .context import validate_limits
+        if not isinstance(prefs, dict) or not all(isinstance(prefs.get(k, ""), str) for k in ("profile", "model")):
+            raise ValueError("Invalid application preferences")
+        RequestOptions.from_preferences(prefs)
+        validate_limits(prefs.get("context_limits", {}))
+
+    @staticmethod
+    def _require_credential_for_change(old, provider, base_url, api_key=None):
+        if old.get("has_key") and api_key is None and (old.get("provider") != provider or old.get("base_url") != base_url):
+            raise AIError("Provider or endpoint changed; enter its credential explicitly.", "credentials")
 
     def _write(self, data):
         fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".profiles-", suffix=".tmp")
@@ -66,18 +98,58 @@ class SettingsStore:
     def save_profile(self, name, provider, base_url, api_key=None, model=""):
         if not name.strip():
             raise AIError("Profile name is required.", "configuration")
+        if api_key:
+            from urllib.parse import urlparse
+            from .providers import is_loopback_host
+            try:
+                parsed = urlparse(base_url)
+                insecure = parsed.scheme == "http" and not is_loopback_host(parsed.hostname)
+            except ValueError:
+                insecure = False  # Malformed URLs are rejected when the profile is used.
+            if insecure:
+                raise AIError("An API key can only be sent over HTTPS, or over HTTP to this computer "
+                              "(localhost). Use an https:// base URL or remove the key.", "configuration")
         with self.lock:
             data = self._read()
             old = data["profiles"].get(name, {})
             # Use a stable account reference; secrets never enter the JSON file.
-            if old.get("has_key") and api_key is None and (old.get("provider") != provider or old.get("base_url") != base_url.rstrip("/")):
-                raise AIError("Provider or endpoint changed; enter its credential explicitly.", "credentials")
+            self._require_credential_for_change(old, provider, base_url.rstrip("/"), api_key)
             ref = old.get("credential_ref", name)
             if api_key is not None:
                 self.secrets.set(ref, api_key)
             data["profiles"][name] = {"provider": provider, "base_url": base_url.rstrip("/"),
                                       "model": model, "credential_ref": ref,
                                       "has_key": bool(api_key) if api_key is not None else old.get("has_key", False)}
+            self._write(data)
+
+    def delete_profile(self, name):
+        """Remove a profile, its stored credential and any app preferences that point at it.
+
+        The credential is removed first; if that fails nothing else changes. A credential still
+        referenced by another profile is kept.
+        """
+        with self.lock:
+            data = self._read()
+            profile = data["profiles"].get(name)
+            if profile is None:
+                raise AIError("Selected profile does not exist.", "configuration")
+            ref = profile["credential_ref"]
+            shared = any(other.get("credential_ref") == ref for other_name, other in data["profiles"].items() if other_name != name)
+            if not shared:
+                remove = getattr(self.secrets, "delete", None)
+                if remove is None:
+                    raise AIError("This credential store cannot remove credentials; profile kept.", "credentials")
+                remove(ref)
+            del data["profiles"][name]
+            for prefs in data["apps"].values():
+                if prefs.get("profile") == name:
+                    prefs.pop("profile", None)
+                    prefs.pop("model", None)
+                limits = prefs.get("context_limits")
+                if isinstance(limits, dict):
+                    limits.pop(name, None)
+                    if not limits:
+                        prefs.pop("context_limits", None)
             self._write(data)
 
     def load_profile(self, name):
@@ -88,17 +160,47 @@ class SettingsStore:
         return profile
 
     def set_app_preferences(self, app_id, **values):
-        allowed = {"profile", "model", "temperature", "max_tokens", "system", "timeout", "streaming"}
+        allowed = {"profile", "model", "temperature", "max_tokens", "system", "timeout", "streaming", "context_limits"}
         if set(values) - allowed:
             raise AIError("Unsupported application preference.", "configuration")
         with self.lock:
             data = self._read()
-            from .execution import RequestOptions
             prefs = dict(data["apps"].get(app_id, {}))
             prefs.update(values)
-            RequestOptions.from_preferences(prefs)
+            try:
+                self._validate_preferences(prefs)
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise AIError("Invalid application preferences.", "configuration") from exc
             data["apps"][app_id] = prefs
             self._write(data)
+
+    def set_context_limit(self, app_id, profile, model, limit):
+        """Atomically set a model-specific budget; None removes that budget."""
+        from .context import validate_limit, validate_limits
+        validate_limit(limit)
+        if not all(isinstance(value, str) and value.strip() for value in (app_id, profile, model)):
+            raise AIError("Application, profile and model are required.", "configuration")
+        with self.lock:
+            data = self._read()
+            if profile not in data["profiles"]:
+                raise AIError("Selected profile does not exist.", "configuration")
+            prefs = data["apps"].setdefault(app_id, {})
+            limits = prefs.setdefault("context_limits", {})
+            models = limits.setdefault(profile, {})
+            if limit is None:
+                models.pop(model, None)
+                if not models:
+                    limits.pop(profile, None)
+                if not limits:
+                    prefs.pop("context_limits", None)
+            else:
+                models[model] = limit
+            validate_limits(limits)
+            self._write(data)
+
+    def get_context_limit(self, app_id, profile, model):
+        from .context import configured_limit
+        return configured_limit(self.app_preferences(app_id), profile, model)
 
     def app_preferences(self, app_id):
         with self.lock:
@@ -115,7 +217,7 @@ class SettingsStore:
     def import_settings(self, path):
         try:
             incoming = json.loads(Path(path).read_text(encoding="utf-8"))
-            if incoming.get("version") != 2 or not isinstance(incoming.get("profiles"), dict) or not isinstance(incoming.get("apps"), dict):
+            if not isinstance(incoming, dict) or incoming.get("version") != 2 or not isinstance(incoming.get("profiles"), dict) or not isinstance(incoming.get("apps"), dict):
                 raise ValueError()
             profiles = {}
             for name, profile in incoming["profiles"].items():
@@ -124,19 +226,20 @@ class SettingsStore:
                 if not all(isinstance(profile.get(k, ""), str) for k in ("provider", "base_url", "model")):
                     raise ValueError()
                 profiles[name] = {k: profile.get(k, "") for k in ("provider", "base_url", "model")}
+                profiles[name]["base_url"] = profiles[name]["base_url"].rstrip("/")
             apps = {}
             for name, prefs in incoming["apps"].items():
                 if not isinstance(name, str) or not isinstance(prefs, dict):
                     raise ValueError()
-                from .execution import RequestOptions
-                RequestOptions.from_preferences(prefs)
-                apps[name] = {k: v for k, v in prefs.items() if k in {"profile", "model", "temperature", "max_tokens", "system", "timeout", "streaming"}}
-        except (ValueError, TypeError, AttributeError, OSError) as exc:
+                self._validate_preferences(prefs)
+                apps[name] = {k: v for k, v in prefs.items() if k in {"profile", "model", "temperature", "max_tokens", "system", "timeout", "streaming", "context_limits"}}
+        except (ValueError, TypeError, OverflowError, OSError, AIError) as exc:
             raise AIError("Invalid settings import; no changes made.", "configuration") from exc
         with self.lock:
             data = self._read()
             for name, profile in profiles.items():
                 old = data["profiles"].get(name, {})
+                self._require_credential_for_change(old, profile["provider"], profile["base_url"])
                 profile.update(credential_ref=old.get("credential_ref", name), has_key=old.get("has_key", False))
                 data["profiles"][name] = profile
             data["apps"].update(apps)
@@ -144,7 +247,7 @@ class SettingsStore:
 
     def migrate_legacy(self, path=None):
         """Explicit migration; keep the original file, never run during import."""
-        from .legacy.encryption import decrypt_key
+        from .legacy_import import decrypt_key
         legacy = Path(path) if path else self.path.parent / "providers.json"
         try:
             data = json.loads(legacy.read_text(encoding="utf-8"))

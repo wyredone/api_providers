@@ -19,6 +19,7 @@ class ComparisonTests(unittest.TestCase):
     def harness(self):
         store = Mock()
         store.list_profiles.return_value = {"shared": {"provider": "OpenRouter"}}
+        store.get_context_limit.side_effect = lambda app_id, profile, model: {"model-a": 8192, "model-b": 16384}[model]
         variables = [Mock(), Mock()]
         for variable in variables:
             variable.get.return_value = "shared"
@@ -44,6 +45,7 @@ class ComparisonTests(unittest.TestCase):
             DemoApp.run_comparison(app)
         self.assertEqual(run.call_count, 2)
         self.assertEqual([call.args[4] for call in run.call_args_list], ["model-a", "model-b"])
+        self.assertEqual([call.args[2].context_limit for call in run.call_args_list], [8192, 16384])
         for call in run.call_args_list:
             self.assertEqual(call.args[1], [{"role": "user", "content": "Same question"}])
             self.assertIs(call.args[5], app.cancel)

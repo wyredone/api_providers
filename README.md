@@ -36,6 +36,7 @@ Public API:
 | `ProviderSettingsPanel(parent, client, on_saved=None)` | Embeddable `ttk.Frame`; host owns layout, theme and event loop |
 | `open_settings(parent, client, on_saved=None)` | Opens a `Toplevel`; no additional root or nested mainloop |
 | `SettingsStore(path=None, secrets=None)` | Shared profiles and isolated app preferences |
+| `store.delete_profile(name)` | Removes a profile, its saved key and any app selections that use it |
 | `register_provider(name, adapter_class, default_url="")` | Explicit adapter extension hook |
 
 Generation accepts `profile`, `model`, `temperature`, and `max_tokens` overrides.
@@ -97,7 +98,7 @@ helper in `api_providers.conversation` handles committed turns and chat files.
   apart from UTF-8 encoding. Partial responses from failed/cancelled requests
   can also be copied or saved. Comparison panels have independent Copy/Save.
 - **Retry Last Request:** repeat the latest request's original profile/model,
-  generation settings, effective system instructions, full context and staged
+  generation settings, effective system instructions, context budget and staged
   file contents. Successful retries replace the last answer instead of adding
   a duplicate turn. Failure leaves the prior committed answer intact. Retry is
   reset by New/Clear/Load and is not reconstructed from saved chat files.
@@ -109,7 +110,7 @@ helper in `api_providers.conversation` handles committed turns and chat files.
 - **Task preset:** Custom, Summarize, Rewrite, Classify Files, Extract JSON and
   Explain Code. Preset instructions layer onto the user's system instructions
   for the next request; existing custom prompt text is preserved. Extract JSON
-  requests JSON but does not yet validate generated responses or enforce a schema.
+  validates completed responses as strict JSON; invalid responses fail the request.
 - **Attach Files / Manage Files:** load TXT, Markdown, JSON and CSV as source text,
   preview individual files, and remove staged files. Supports UTF-8 (optional
   BOM) and BOM-marked UTF-16. JSON must parse; CSV reports row/column counts and
@@ -149,8 +150,42 @@ calling worker thread and should enqueue UI updates. An explicitly supplied
 out still uses the application's saved temperature. Request timeout is respected
 by the runner and cancellation remains cooperative.
 
-Full chat history is sent on every follow-up; automatic context trimming and
-provider-specific context-limit discovery are future work.
+### Context window management
+
+Context budgeting is opt-in, scoped to the application ID, profile and exact model
+ID. In the demo, open Request Settings and choose **Configure selected model context
+limit**. Enter a total token budget, or 0 to disable it. For other apps:
+
+```python
+client.store.set_context_limit(client.app_id, "my-profile", "my-model", 8192)
+plan = client.preview_context(messages=history, system="Be concise",
+                              profile="my-profile", model="my-model", max_tokens=1024)
+print(plan.report.summary())
+answer = client.generate(messages=history, system="Be concise",
+                         profile="my-profile", model="my-model", max_tokens=1024,
+                         on_context=lambda report: print(report.summary()))
+```
+
+`generate` and `stream` both honor stored limits. Pass `context_limit=<positive
+integer>` to override a request or `context_limit=None` to disable it explicitly.
+`on_context` receives a `ContextReport` before the provider request; without a
+callback, trimmed requests emit `ContextTrimWarning`. `preview_context` makes no
+network request and does not read credentials. Request preview and demo statistics
+show estimated utilization and omitted turns. Retries retain the original budget;
+comparisons use the independent budgets of their selected models.
+
+The planner reserves the full requested output-token budget and removes oldest
+complete user/assistant pairs as necessary. It never removes system instructions,
+the latest user message (including attachments), or any saved chat history. If
+mandatory input and reserved output cannot fit, an `AIError` with category
+`context_overflow` is raised before contacting the provider. Estimates use UTF-8
+bytes divided by three, rounded up, plus message/request framing overhead; this
+is a heuristic, not exact tokenizer usage or a guaranteed upper bound. Choose a
+budget with extra headroom if necessary. Actual provider-reported usage remains
+separate. With no configured limit, full history is sent as before. Automatic
+context-limit discovery and provider-specific tokenizers remain future work.
+This feature applies to the reusable Python engine and demo; the standalone CLI
+retains its independent request behavior.
 
 ## Providers
 
@@ -188,7 +223,10 @@ credential, preventing accidental reuse at a different address.
 Writes use atomic replacement and interprocess file locks. Every operation reads
 fresh state inside the lock so independently running apps retain each other's
 changes. Corrupt metadata is reported and preserved rather than overwritten.
-Configuration import merges profiles and app preferences, preserving local keys.
+Configuration import merges profiles and app preferences, preserving local keys
+only when the provider and normalized endpoint are unchanged. If an authenticated
+profile would change provider or endpoint, the entire import is rejected without
+writing settings; change that profile explicitly with its credential first.
 Export excludes credentials and credential references. It is not a key backup.
 The new engine logs neither authentication headers nor request contents.
 
@@ -207,10 +245,12 @@ fails, earlier migrated profiles remain; repeat after correcting the problem.
 The standalone manager remembers the old default provider; each host app still
 chooses its own profile. Existing legacy backups are not v2 imports.
 
-The former multi-file GUI is archived under `api_providers.legacy` and can be
-opened with `python -m api_providers --legacy`. It does not write v2 profiles and
-is not the recommended host integration. Its request logger redacts credential
-headers; legacy key writes now require successful Windows DPAPI encryption.
+The former multi-file GUI is no longer part of the installed package. It lives in
+`archive/legacy_v1` and opens from the repository folder with
+`python -m archive.legacy_v1` (`python -m api_providers --legacy` now prints that
+command). It does not write v2 profiles and is not the recommended host
+integration. Migration of v1 settings stays in the package
+(`api_providers.legacy_import`), so **Migrate old settings** still works.
 The former duplicate monolithic application is replaced by a compatibility
 launcher. `main.py` remains supported after installation.
 
@@ -228,3 +268,61 @@ resource closure, errors, storage isolation, exports, imports and concurrent
 writes. Live provider access and Windows credential integration should also be
 checked on the target machine. Tool Core can later supply logging and job
 conventions without becoming a mandatory dependency.
+
+## Command-line tool: `cli/`
+
+`cli/aip.py` is a stdlib-only command-line client for OpenRouter, OpenAI, Anthropic,
+Google Gemini, Ollama, Strata and a custom endpoint. It lists providers and models,
+sends chat calls with a cost estimate, a $0.25 approval guard and a daily spend cap,
+keeps a spend log, and refreshes its provider list from this repository's
+`src/api_providers/providers.py`. See [cli/README.md](cli/README.md) and
+[cli/SKILL.md](cli/SKILL.md). Keys are read only from environment variables.
+
+    python3 cli/aip.py providers
+    python3 -m unittest discover -s tests -p 'test_aip.py' -v
+
+### Structured output validation
+
+The request runner supports opt-in `OutputPolicy` from `api_providers.structured`.
+Set `RequestOptions(output_policy=OutputPolicy('json'))` for strict JSON, or
+`OutputPolicy('schema', schema=my_schema)` for JSON Schema Draft 2020-12.
+Set `allow_fences=True` to accept a single enclosing JSON Markdown fence.
+The Extract JSON task preset enables JSON validation by default. Validation runs
+on the complete response, including streamed responses; streamed text is still
+visible before validation. Invalid output produces `output_validation` and is
+not a successful chat turn. Successful `RequestResult.parsed_output` contains the
+parsed value (JSON null is represented by None). Policies are per-request, not
+persisted preferences. No automatic repair, paid retry, or remote schema reference
+fetching occurs. Direct AIClient calls and the standalone CLI remain unchanged.
+
+### Shared pricing API
+
+`from api_providers import pricing` exposes offline `price_for(provider, base, model, tin=0, catalog=None)`, `estimate_cost(provider, base, model, messages, max_tokens, catalog=None)`, and `calculate_cost(provider, base, model, usage, catalog=None)`. USD rates per million tokens are approximate inherited policy, with optional caller-supplied OpenRouter catalog data. This API does not send requests, fetch live prices, or enforce a spending cap. The standalone CLI vendors an identical module; GUI budget integration is separate.
+
+## Profiles, keys and plain HTTP
+
+**Delete** in the settings panel (or `store.delete_profile(name)`) removes the
+profile, its key from the OS credential store, and the profile/model choice of
+every app that used it. Other app preferences are kept. If the key cannot be
+removed, nothing is changed. A custom secret backend needs a `delete(name)`
+method for this to work.
+
+An API key is only sent over HTTPS, or over plain HTTP to this computer
+(`localhost`, `127.x.x.x`, `::1`). Saving a key with an `http://` URL for another
+machine is refused, and an older profile like that fails before anything is sent.
+Local servers on another machine without a key (for example Ollama on the LAN)
+still work over HTTP.
+
+## Maintenance tools
+
+- `python tools/live_check.py` lists models for every saved profile using the
+  keys already saved (free). Add `--generate` to send one short request (up to 32
+  output tokens) per profile; each may be billed a fraction of a cent. Results go
+  to `live_check_results.json`, which never contains keys. Use `--profile NAME`
+  to check one profile and `--model ID` to override the saved model.
+- `python tools/sync_cli.py` checks that the standalone CLI's copies
+  (`cli/pricing.py`, `cli/providers.json`, `cli/providers.lastgood.json`) match
+  the package; `--write` updates them. The test suite runs this check. Edit the
+  package, not the copies.
+- The version lives only in `src/api_providers/__init__.py`; `pyproject.toml`
+  and the `api_providers.py` launcher read it from there.

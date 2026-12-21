@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "api-providers"
-version = "2.1.0"
+dynamic = ["version"]
 description = "Reusable AI provider engine and embeddable Tkinter settings"
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = ["requests>=2.31", "filelock>=3.12", "keyring>=24"]
+dependencies = ["requests>=2.31", "filelock>=3.12", "keyring>=24", "jsonschema>=4.22,<5"]
 
 [project.optional-dependencies]
 service = ["fastapi>=0.100", "uvicorn>=0.23", "pydantic>=2"]
@@ -20,6 +20,9 @@ api-providers-service = "api_providers.service:main"
 
 [project.gui-scripts]
 api-providers-gui = "api_providers.manager:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "api_providers.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

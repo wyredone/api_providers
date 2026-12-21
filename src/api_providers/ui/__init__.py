@@ -35,7 +35,8 @@ class ProviderSettingsPanel(ttk.Frame):
         self.actions = []
         for label, action in (("Save", self.save), ("Fetch models", self.fetch_models),
                               ("Test", self.test), ("Import", self.import_settings),
-                              ("Export", self.export_settings), ("Migrate old settings", self.migrate)):
+                              ("Export", self.export_settings), ("Migrate old settings", self.migrate),
+                              ("Delete", self.delete_profile)):
             button = ttk.Button(buttons, text=label, command=action)
             button.pack(side="left", padx=2)
             self.actions.append(button)
@@ -88,7 +89,8 @@ class ProviderSettingsPanel(ttk.Frame):
             if not self.url.get().strip():
                 raise ValueError("Base URL is required.")
             # Validate URL without contacting a provider or retrieving secrets.
-            adapter = REGISTRY[self.provider.get()](self.provider.get(), self.url.get().strip())
+            adapter = REGISTRY[self.provider.get()](self.provider.get(), self.url.get().strip(),
+                                                    api_key=self.key.get().strip())
             adapter.close()
             self.client.store.save_profile(name, self.provider.get(), self.url.get().strip(),
                                            self.key.get().strip() or None)
@@ -103,6 +105,30 @@ class ProviderSettingsPanel(ttk.Frame):
         except Exception as exc:
             self.status.set(str(exc))
             return False
+
+    def delete_profile(self):
+        name = self.profile.get().strip()
+        if name not in self.client.store.list_profiles():
+            self.status.set("Select a saved profile to delete.")
+            return
+        if not messagebox.askyesno("Delete profile",
+                                   "Delete profile '%s' and its saved API key?\n\n"
+                                   "Every app that uses this profile will need a new one. "
+                                   "This cannot be undone." % name, parent=self):
+            return
+        try:
+            self.client.store.delete_profile(name)
+        except Exception as exc:
+            self.status.set(str(exc))
+            return
+        self.profile.set("")
+        self.key.set("")
+        self.model.set("")
+        self.model_box.configure(values=())
+        self.profile_box.configure(values=list(self.client.store.list_profiles()))
+        self.status.set("Deleted profile " + name + " and its saved key.")
+        if self.on_saved:
+            self.on_saved(self.client)
 
     def run_job(self, work, complete):
         if self.busy:

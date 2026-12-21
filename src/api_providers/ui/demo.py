@@ -4,8 +4,9 @@ import threading
 import time
 import json
 from datetime import datetime
+from dataclasses import asdict, replace
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 from ..client import AIClient
 from ..conversation import Conversation
 from ..types import AIError
@@ -170,6 +171,8 @@ class DemoApp(ttk.Frame):
             ttk.Entry(fields, textvariable=variable, width=16).grid(row=row, column=1, sticky="w", padx=10)
         ttk.Checkbutton(self.request_tab, text="Stream response", variable=self.streaming).pack(anchor="w")
         self.button(self.request_tab, "Save request preferences", self.save_request_settings).pack(anchor="w", pady=10)
+        self.button(self.request_tab, "Configure selected model context limit", self.configure_context_limit).pack(anchor="w", pady=4)
+        ttk.Label(self.request_tab, text="Optional per-profile/model budget. Older complete turns may be omitted; saved chat stays intact. Estimates are not exact tokenizer counts.", wraplength=700).pack(anchor="w")
         ttk.Label(self.request_tab, text="All generation controls are saved for this application ID using Save request preferences. Some models reject optional parameters.", wraplength=700).pack(anchor="w")
 
     def build_activity(self):
@@ -335,12 +338,29 @@ class DemoApp(ttk.Frame):
         except AIError as exc:
             self.status.set(str(exc))
 
+    def configure_context_limit(self):
+        profile, model = self.profile.get(), self.model.get().strip()
+        if not profile or not model:
+            self.status.set("Select a profile and model first.")
+            return
+        try:
+            current = self.client.store.get_context_limit(self.client.app_id, profile, model)
+            limit = simpledialog.askinteger("Model context limit", "%s / %s\nTotal token budget (0 disables trimming):" % (profile, model),
+                                            initialvalue=current or 0, minvalue=0, parent=self.winfo_toplevel())
+            if limit is not None:
+                self.client.store.set_context_limit(self.client.app_id, profile, model, limit or None)
+                self.status.set("Model context limit saved: %s." % (limit or "disabled"))
+        except AIError as exc:
+            self.status.set(str(exc))
+
     def make_draft(self):
         profile, model = self.profile.get(), self.model.get().strip()
         if not profile or not model:
             raise AIError("Select a profile and model first.", "configuration")
+        limit = self.client.store.get_context_limit(self.client.app_id, profile, model)
+        options = replace(self.request_options(), context_limit=limit)
         return RequestDraft.create(self.conversation, self.prompt.get("1.0", "end").strip(),
-                                   self.attachments, self.request_options(), self.preset.get(), profile, model)
+                                   self.attachments, options, self.preset.get(), profile, model)
 
     def generate(self):
         if self.busy:
@@ -363,6 +383,13 @@ class DemoApp(ttk.Frame):
         self.start_draft(self.last_request)
 
     def start_draft(self, draft):
+        try:
+            plan = self.client.preview_context(messages=draft.messages, system=draft.options.system,
+                                               profile=draft.profile, model=draft.model, max_tokens=draft.options.max_tokens,
+                                               context_limit=draft.options.context_limit)
+        except AIError as exc:
+            self.status.set(str(exc))
+            return
         self.last_request = draft
         # Display the original context for retries without modifying saved history.
         self.output.configure(state="normal")
@@ -378,10 +405,10 @@ class DemoApp(ttk.Frame):
         self.set_busy(True)
         self.cancel_button.configure(state="normal")
         self.status.set("Generating...")
-        self.log("Generation started with %s context messages." % len(draft.messages))
+        self.log("Generation started with %s context messages. %s" % (len(plan.messages), plan.report.summary()))
         self.run_started = time.monotonic()
         provider = self.client.store.list_profiles().get(draft.profile, {}).get("provider", "")
-        self.active_stats = RequestStats(draft.profile, draft.model, provider)
+        self.active_stats = RequestStats(draft.profile, draft.model, provider, context=plan.report)
         self.stats_text.set(self.format_stats(self.active_stats))
         def worker():
             result = run_request(self.client, draft.messages, draft.options, draft.profile, draft.model, self.cancel,
@@ -465,13 +492,18 @@ class DemoApp(ttk.Frame):
     def preview_request(self):
         try:
             draft = self.make_draft()
+            plan = self.client.preview_context(messages=draft.messages, system=draft.options.system,
+                                               profile=draft.profile, model=draft.model, max_tokens=draft.options.max_tokens,
+                                               context_limit=draft.options.context_limit)
             payload = {"profile": draft.profile, "model": draft.model, "system": draft.options.system,
-                       "messages": draft.messages, "temperature": draft.options.temperature,
+                       "messages": [message for message in plan.messages if message["role"] != "system"],
+                       "context_estimate": asdict(plan.report), "context_notice": plan.report.summary(),
+                       "temperature": draft.options.temperature,
                        "max_tokens": draft.options.max_tokens, "timeout": draft.options.timeout,
                        "streaming": draft.options.streaming}
             text = json.dumps(payload, indent=2, ensure_ascii=False)
             self.preview_text("Request preview — %s context messages / %s UTF-8 bytes" %
-                              (len(draft.messages), format(len(text.encode("utf-8")), ",")), text)
+                              (len(payload["messages"]), format(len(text.encode("utf-8")), ",")), text)
         except AIError as exc:
             self.status.set(str(exc))
 
@@ -535,9 +567,10 @@ class DemoApp(ttk.Frame):
         seconds = stats.elapsed if elapsed is None else elapsed
         first = "" if stats.first_text is None else "%.2f s" % stats.first_text
         tokens = lambda value: "" if value is None else str(value)
-        return ("%s | %s / %s | %s | %.2f s | First text: %s | Input: %s | Output: %s | Total: %s"
+        text = ("%s | %s / %s | %s | %.2f s | First text: %s | Input: %s | Output: %s | Total: %s"
                 % (stats.status.title(), stats.provider, stats.model, stats.profile, seconds, first,
                    tokens(stats.prompt_tokens), tokens(stats.completion_tokens), tokens(stats.total_tokens)))
+        return text + (" | " + stats.context.summary() if stats.context is not None else "")
 
     def build_comparison(self):
         ttk.Label(self.comparison_tab, text="Run sends two requests with the same prompt, task preset, staged attachments and Request Settings. Charges may apply to each. Chat history is excluded.", wraplength=780).pack(anchor="w", pady=5)
@@ -627,6 +660,7 @@ class DemoApp(ttk.Frame):
             targets = [(self.compare_profile_vars[i].get(), self.compare_model_vars[i].get().strip()) for i in (0, 1)]
             if any(profile not in profiles or not model for profile, model in targets):
                 raise AIError("Select a saved profile and model for both sides.", "configuration")
+            limits = [self.client.store.get_context_limit(self.client.app_id, profile, model) for profile, model in targets]
         except AIError as exc:
             self.status.set(str(exc))
             return
@@ -645,10 +679,10 @@ class DemoApp(ttk.Frame):
             self.comparison_started[index] = time.monotonic()
             self.comparison_stats[index] = RequestStats(profile, model, profiles[profile]["provider"])
             self.compare_stats_vars[index].set(self.format_stats(self.comparison_stats[index]))
-            def worker(i=index, name=profile, selected=model):
+            def worker(i=index, name=profile, selected=model, limit=limits[index]):
                 # Separate sessions: never share an injected requests.Session across threads.
                 client = AIClient(self.client.app_id, self.client.store, options.timeout)
-                result = run_request(client, [{"role": "user", "content": prompt}], options, name, selected, self.cancel,
+                result = run_request(client, [{"role": "user", "content": prompt}], replace(options, context_limit=limit), name, selected, self.cancel,
                                      on_text=lambda text: self.events.put(("compare_text", i, text)),
                                      on_stats=lambda stats: self.events.put(("compare_stats", i, stats)))
                 self.events.put(("compare_result", i, result))
