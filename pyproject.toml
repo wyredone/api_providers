@@ -10,8 +10,13 @@ readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["requests>=2.31", "filelock>=3.12", "keyring>=24", "jsonschema>=4.22,<5"]
 
+[project.optional-dependencies]
+service = ["fastapi>=0.100", "uvicorn>=0.23", "pydantic>=2"]
+dev = ["pytest>=7"]
+
 [project.scripts]
 api-providers = "api_providers.manager:main"
+api-providers-service = "api_providers.service:main"
 
 [project.gui-scripts]
 api-providers-gui = "api_providers.manager:main"
