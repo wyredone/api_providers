@@ -1,7 +1,8 @@
 """Public AI client with app-specific profile resolution."""
 import time
 import warnings
-from .categories import ALL, parse_category
+from . import categories
+from .pricing import is_free_endpoint, table_price
 from .context import USE_CONFIGURED_LIMIT, ContextTrimWarning, configured_limit, plan_context
 from .providers import DEFAULTS, REGISTRY
 from .storage import SettingsStore
@@ -39,19 +40,75 @@ class AIClient:
                                      api_key=config["api_key"], timeout=self.timeout, session=self.session)
         return adapter, selected, prefs
 
-    def list_models(self, profile=None, category=None):
-        """Models for a profile. category ("chat", "image", "video", "audio", "embedding", "other"
-        or "all") keeps only that kind; see api_providers.categories for how kinds are decided."""
-        try:
-            wanted = parse_category(category)
-        except ValueError as exc:
-            raise AIError(str(exc), "configuration") from exc
+    def list_models(self, profile=None, category=None, *, capabilities=None, search=None, sort=None,
+                    max_input_price=None, max_output_price=None, max_image_price=None):
+        """Models for a profile, filtered and sorted. With no filters this is the provider's whole list.
+
+        category: a type ("chat", "vision", "image", "video", "tts", "stt", "music", "embedding",
+        "rerank", "moderation", "other"), "audio" (tts, stt or music) or "all". A model with several
+        types (chat + vision, image + chat) matches each of them.
+        capabilities: tags that must all be present: "tools", "json", "reasoning", "vision",
+        "long_context" (a list, or one comma-separated string).
+        search: words that must all appear in the model ID or name.
+        sort: "default" (provider order), "name", "price", "context" or "newest".
+        max_input_price / max_output_price: dollars per million tokens; max_image_price: dollars per image.
+        A model whose capability or price is unknown is left out while that filter is on; see
+        api_providers.categories for where each value comes from. Bad filter values raise AIError
+        before any request is sent."""
+        filters = self._filters(category, capabilities, search, sort, max_input_price, max_output_price, max_image_price)
         adapter, _, _ = self._resolve(profile)
         try:
             models = adapter.list_models()
         finally:
             adapter.close()
-        return models if wanted == ALL else [m for m in models if m.category == wanted]
+        return self._select(models, profile, filters)
+
+    def filter_models(self, models, profile=None, *, category=None, capabilities=None, search=None, sort=None,
+                      max_input_price=None, max_output_price=None, max_image_price=None, report=None):
+        """Filter and sort models already fetched (no request). Same filters as list_models. The
+        profile only supplies fallback prices: the approximate price table, or free for Ollama on
+        this computer. When `report` is a dict it gets "total", "shown" and "no_data"."""
+        filters = self._filters(category, capabilities, search, sort, max_input_price, max_output_price, max_image_price)
+        return self._select(models, profile, filters, report)
+
+    @staticmethod
+    def _filters(category, capabilities, search, sort, max_input_price, max_output_price, max_image_price):
+        try:
+            if search is not None and not isinstance(search, str):
+                raise ValueError("Search must be text.")
+            return {"category": categories.parse_category(category),
+                    "capabilities": categories.parse_capabilities(capabilities),
+                    "search": search, "sort": categories.parse_sort(sort),
+                    "max_input_price": categories.parse_price(max_input_price, "input price"),
+                    "max_output_price": categories.parse_price(max_output_price, "output price"),
+                    "max_image_price": categories.parse_price(max_image_price, "image price")}
+        except ValueError as exc:
+            raise AIError(str(exc), "configuration") from exc
+
+    def _price_fallback(self, profile):
+        try:
+            config = self.store.list_profiles().get(profile or self.store.app_preferences(self.app_id).get("profile"))
+        except Exception:
+            config = None
+        if not config:
+            return None
+        provider, base = config.get("provider"), config.get("base_url") or DEFAULTS.get(config.get("provider"), "")
+        if is_free_endpoint(provider, base):
+            return lambda model_id: (0.0, 0.0)
+        if provider == "OpenRouter":
+            return None  # OpenRouter lists live prices; unknown there means variable
+        return lambda model_id: (lambda t: t[:2] if t else None)(table_price(model_id))
+
+    def _select(self, models, profile, filters, report=None):
+        plain = (filters["category"] == categories.ALL and not filters["capabilities"] and not filters["search"]
+                 and filters["sort"] == "default" and filters["max_input_price"] is None
+                 and filters["max_output_price"] is None and filters["max_image_price"] is None)
+        if plain:
+            models = list(models)
+            if isinstance(report, dict):
+                report.update(total=len(models), shown=len(models), no_data=0)
+            return models
+        return categories.select(models, fallback_price=self._price_fallback(profile), report=report, **filters)
 
     def test_connection(self, profile=None):
         started = time.monotonic()

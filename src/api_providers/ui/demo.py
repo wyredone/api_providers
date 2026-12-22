@@ -11,7 +11,8 @@ from ..client import AIClient
 from ..conversation import Conversation
 from ..types import AIError
 from ..execution import RequestOptions, RequestStats, run_request
-from . import open_settings, category_labels, category_from_label
+from . import (open_settings, category_labels, category_from_label, ModelFilters, describe_filters,
+               no_data_note)
 from .. import categories
 from . import markdown
 from ..tasks import PRESETS, RequestDraft, load_attachment, validate_attachments, compose_prompt, preset_options
@@ -82,6 +83,9 @@ class DemoApp(ttk.Frame):
         self.model_box.bind("<<ComboboxSelected>>", self.model_changed)
         self.category_box.bind("<<ComboboxSelected>>", self.category_changed)
         self.model_box.bind("<FocusOut>", self.model_changed)
+        # Tags, search, sort and price caps apply to the top picker and both comparison sides.
+        self.filters = ModelFilters(self, self.filters_changed)
+        self.filters.build(self).pack(fill="x", pady=(0, 8))
 
         self.tabs = ttk.Notebook(self)
         self.tabs.pack(fill="both", expand=True)
@@ -264,16 +268,29 @@ class DemoApp(ttk.Frame):
             self.status.set(str(exc))
 
     def model_ids(self, profile, category_label):
-        """IDs of the fetched models for a profile that match the chosen model type."""
+        """IDs of the fetched models for a profile that match the chosen type and the shared filters."""
         wanted = category_from_label(category_label)
-        return [m.id for m in self.model_cache.get(profile, []) if categories.matches(m.category, wanted)]
+        self.report = {}
+        shown = self.client.filter_models(self.model_cache.get(profile, []), profile or None, category=wanted,
+                                          report=self.report, **self.filters.options())
+        return [m.id for m in shown]
+
+    def filter_text(self, category_label):
+        return describe_filters(category_label, self.filters.options())
 
     def category_changed(self, event=None):
         ids = self.model_ids(self.profile.get(), self.model_category.get())
         self.model_box.configure(values=ids)
         if self.profile.get() in self.model_cache:
-            self.status.set("Showing %s of %s models (%s)." % (len(ids), len(self.model_cache[self.profile.get()]),
-                                                                self.model_category.get()))
+            self.status.set("Showing %s of %s models (%s).%s" % (len(ids), len(self.model_cache[self.profile.get()]),
+                                                                  self.filter_text(self.model_category.get()),
+                                                                  no_data_note(self.report)))
+
+    def filters_changed(self):
+        """A shared filter changed: refresh the top picker and both comparison sides."""
+        for index in range(len(getattr(self, "compare_models", []))):
+            self.compare_category_changed(index)
+        self.category_changed()
 
     def model_changed(self, event=None):
         if not self.busy and self.profile.get():
@@ -325,7 +342,9 @@ class DemoApp(ttk.Frame):
             if not self.model.get() and ids:
                 self.model.set(ids[0])
                 self.model_changed()
-            self.status.set("Found %s models; showing %s (%s)." % (len(models), len(ids), self.model_category.get()))
+            self.status.set("Found %s models; showing %s (%s).%s" % (len(models), len(ids),
+                                                                    self.filter_text(self.model_category.get()),
+                                                                    no_data_note(self.report)))
             self.log("Model refresh completed: %s models." % len(models))
         self.job(lambda: self.client.list_models(name), ready)
 
@@ -667,8 +686,9 @@ class DemoApp(ttk.Frame):
             self.compare_models[index].configure(values=ids)
             if not self.compare_model_vars[index].get() and ids:
                 self.compare_model_vars[index].set(ids[0])
-            self.status.set("Found %s models for comparison; showing %s (%s)."
-                            % (len(models), len(ids), self.compare_category_vars[index].get()))
+            self.status.set("Found %s models for comparison; showing %s (%s).%s"
+                            % (len(models), len(ids), self.filter_text(self.compare_category_vars[index].get()),
+                               no_data_note(self.report)))
         self.job(lambda: self.client.list_models(name), ready)
 
     def use_chat_prompt(self):

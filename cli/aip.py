@@ -791,43 +791,58 @@ def cmd_models(a):
     cats = load_categories()
     try:
         wanted = cats.parse_category(a.category)
+        tags = cats.parse_capabilities(a.cap)
+        order = cats.parse_sort("price" if a.sort_price else a.sort)
+        caps = {"max_input_price": cats.parse_price(a.max_input_price, "input price"),
+                "max_output_price": cats.parse_price(a.max_price, "output price"),
+                "max_image_price": cats.parse_price(a.max_image_price, "image price")}
     except ValueError as e:
         raise AipError(str(e))
     pv = Prov(find_provider(load_defs(), a.provider), a.timeout)
     ms = pv.models()
+    if is_free_endpoint(pv.name, pv.base):
+        fallback = lambda mid: (0.0, 0.0)
+    elif pv.name == "OpenRouter":
+        fallback = None  # live prices; a missing one means variable
+    else:
+        fallback = lambda mid: (lambda t: t[:2] if t else None)(table_price(mid))
+    report = {}
+    ms = cats.select(ms, category=wanted, capabilities=tags, search=a.filter, sort=order,
+                     fallback_price=fallback, report=report, **caps)
     for m in ms:
-        m["category"] = cats.model_category(m["id"], m["raw"])
-    if wanted != cats.ALL:
-        ms = [m for m in ms if m["category"] == wanted]
-    if a.filter:
-        f = a.filter.lower()
-        ms = [m for m in ms if f in (m["id"] + " " + str(m["raw"].get("name", ""))).lower()]
-    if a.sort_price:
-        if pv.name == "OpenRouter":
-            def key(m):
-                pr = m["raw"].get("pricing") or {}
-                o, i = real_price(per_m(pr.get("completion"))), real_price(per_m(pr.get("prompt")))
-                return (o is None or i is None, o if o is not None else 0, i if i is not None else 0, m["id"])
-            ms.sort(key=key)
-        else:
-            print("aip: note: --sort-price only works for OpenRouter; list not sorted", file=sys.stderr)
+        m["facts"] = cats.describe(m, fallback)
+        m["category"] = m["facts"]["types"][0]
     if a.json:
-        # Provider records as returned; "aip_category" is added so scripts can filter without re-deciding.
-        rows = [dict(m["raw"], aip_category=m["category"]) for m in ms]
+        # Provider records as returned, plus what aip decided, so scripts can filter without re-deciding.
+        rows = [dict(m["raw"], aip_category=m["category"], aip_types=m["facts"]["types"],
+                     aip_capabilities=[t for t, v in m["facts"]["capabilities"].items() if v],
+                     aip_price=m["facts"]["prices"], aip_context=m["facts"]["context_length"]) for m in ms]
         print(clean(json.dumps(rows, indent=1), keep_newlines=False)); return 0
     what = []
     if wanted != cats.ALL: what.append(cats.label(wanted).lower())
+    if tags: what.append("needs " + "+".join(tags))
     if a.filter: what.append("matching %r" % a.filter)
+    if caps["max_input_price"] is not None: what.append("input <= $%g/M" % caps["max_input_price"])
+    if caps["max_output_price"] is not None: what.append("output <= $%g/M" % caps["max_output_price"])
+    if caps["max_image_price"] is not None: what.append("<= $%g/image" % caps["max_image_price"])
+    if order != "default": what.append("sorted by " + order)
     print("%d models%s" % (len(ms), (" (" + ", ".join(what) + ")") if what else ""))
     for m in ms[:a.limit]:
-        r = m["raw"]
+        r, f = m["raw"], m["facts"]
+        kinds = "+".join(f["types"])
+        tagtext = ",".join(t for t, v in f["capabilities"].items() if v) or "-"
         if pv.name == "OpenRouter":
             pr = r.get("pricing") or {}
-            print("%-50s %-9s ctx=%-8s in=%s out=%s /M" % (clean(m["id"]), m["category"], clean(r.get("context_length", "?")),
-                  fmt_price(per_m(pr.get("prompt"))), fmt_price(per_m(pr.get("completion")))))
+            print("%-50s %-16s ctx=%-8s in=%s out=%s /M  %s" % (clean(m["id"]), kinds, clean(r.get("context_length", "?")),
+                  fmt_price(per_m(pr.get("prompt"))), fmt_price(per_m(pr.get("completion"))), tagtext))
         else:
-            print("%-50s %-9s %s" % (clean(m["id"]), m["category"], clean(r.get("display_name") or r.get("context_length") or "")))
+            extra = clean(r.get("display_name") or "")
+            if f["context_length"]: extra = ("ctx=%s %s" % (f["context_length"], extra)).strip()
+            print("%-50s %-16s %s  %s" % (clean(m["id"]), kinds, tagtext, extra))
     if len(ms) > a.limit: print("... %d more (use --filter or --limit)" % (len(ms) - a.limit))
+    if report.get("no_data"):
+        print("aip: note: %d more hidden because %s gives no data for a chosen capability or price"
+              % (report["no_data"], pv.name), file=sys.stderr)
     return 0
 
 
@@ -1067,7 +1082,10 @@ def cmd_refresh(a):
         return r.stdout.strip()
 
     def move_aside(kind):
-        dest = parent / ("%s.old-%s-%09d-%s-%d" % (CLONE.name, time.strftime("%Y%m%d-%H%M%S"), int(time.time() * 1e9) % 10**9, kind, os.getpid()))
+        # One clock read for both parts: two reads can straddle a second and make a newer copy sort as older.
+        now = time.time_ns()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now // 10**9))
+        dest = parent / ("%s.old-%s-%09d-%s-%d" % (CLONE.name, stamp, now % 10**9, kind, os.getpid()))
         os.replace(str(CLONE), str(dest))
         olds = sorted(p for p in parent.glob(CLONE.name + ".old-*") if p.is_dir())   # timestamp comes first, so name order = age
         for p in olds[:-2]:
@@ -1190,10 +1208,19 @@ def build_parser():
     common.add_argument("--timeout", type=timeout_val, default=DEFAULT_TIMEOUT, help="seconds for a whole request (default %d, max %d)" % (DEFAULT_TIMEOUT, MAX_TIMEOUT))
     sp.add_parser("providers", allow_abbrev=False, help="list providers and whether key env vars are set").set_defaults(f=cmd_providers)
     m = sp.add_parser("models", parents=[common], allow_abbrev=False, help="list live models"); m.set_defaults(f=cmd_models)
-    m.add_argument("provider"); m.add_argument("--filter"); m.add_argument("--limit", type=pos_int, default=50)
+    m.add_argument("provider")
+    m.add_argument("--filter", "--search", dest="filter", help="words that must all appear in the model ID or name")
+    m.add_argument("--limit", type=pos_int, default=50)
     m.add_argument("--category", "--type", dest="category", default="all",
-                   help="only this kind: all (default), chat, image, video, audio, embedding or other")
-    m.add_argument("--sort-price", action="store_true", help="OpenRouter: cheapest output price first, variable-price last")
+                   help="only this kind: all (default), chat, vision, image, video, audio (tts, stt or music), "
+                        "tts, stt, music, embedding, rerank, moderation or other")
+    m.add_argument("--cap", "--capability", dest="cap", action="append", default=None,
+                   help="needs this capability (repeat or comma-separate): tools, json, reasoning, vision, long_context")
+    m.add_argument("--sort", default="default", help="default (provider order), name, price, context or newest")
+    m.add_argument("--sort-price", action="store_true", help="same as --sort price: cheapest output first, unknown or variable last")
+    m.add_argument("--max-price", help="max output price in $ per million tokens")
+    m.add_argument("--max-input-price", help="max input price in $ per million tokens")
+    m.add_argument("--max-image-price", help="max price in $ per generated image")
     m.add_argument("--json", action="store_true")
     c = sp.add_parser("chat", parents=[common], allow_abbrev=False, help="send a prompt (cost-estimated and logged)"); c.set_defaults(f=cmd_chat)
     c.add_argument("provider"); c.add_argument("model"); c.add_argument("prompt", nargs="?")
