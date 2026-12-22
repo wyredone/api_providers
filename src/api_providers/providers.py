@@ -27,6 +27,12 @@ def is_loopback_host(host):
         return False
 
 
+def is_openrouter(base_url):
+    """True for OpenRouter's own API host, whatever the profile's provider name."""
+    host = (urlparse(base_url).hostname or "").lower()
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
 def _object(value):
     if not isinstance(value, dict):
         raise AIError("Provider returned an unexpected object format.", "protocol")
@@ -136,7 +142,9 @@ class Adapter:
             response.close()
 
     def list_models(self):
-        data = self.decode(self.request("GET", "/models"))
+        # OpenRouter lists only text-output models unless asked for every output type.
+        params = {"output_modalities": "all"} if is_openrouter(self.base_url) else None
+        data = self.decode(self.request("GET", "/models", params=params))
         return _models(data, "data", "id", ("name", "display_name"))
 
     def payload(self, model, messages, temperature, max_tokens, stream):

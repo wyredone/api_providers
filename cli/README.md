@@ -8,9 +8,13 @@ Provider list, base URLs and protocols are vendored from Kevin's repo https://gi
     python3 /home/box/shared/ai-providers/aip.py providers
     python3 /home/box/shared/ai-providers/aip.py models openrouter --filter deepseek --limit 20
     python3 /home/box/shared/ai-providers/aip.py models openrouter --sort-price --limit 15
+    python3 /home/box/shared/ai-providers/aip.py models openai --category image   # chat, image, video, audio, embedding, other
     python3 /home/box/shared/ai-providers/aip.py chat openrouter deepseek/deepseek-v4.1-flash-1017 "Summarize: ..." --max-tokens 200 --bot kody
     python3 /home/box/shared/ai-providers/aip.py spend [--days 7] [--live] [--json]
     python3 /home/box/shared/ai-providers/aip.py refresh     # re-pull the repo and rebuild providers.json
+
+`categories.py` (the model-type rules) and `pricing.py` are byte-for-byte copies of the package's files and must sit next to
+`aip.py`; `tools/sync_cli.py` checks them. Only `models` needs `categories.py`.
 
 ## Safeguards (same as the repo where it has one)
 - Redirects are never followed, so a key is never forwarded to another host. Proxy environment variables are ignored for

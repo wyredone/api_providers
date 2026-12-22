@@ -31,7 +31,7 @@ Public API:
 | `AIClient(app_id, store=None, timeout=60, session=None)` | Per-app client; optional injected store and HTTP session |
 | `client.generate(prompt, system="", ...)` | Returns `AIResponse` with text, provider, model, usage and finish reason |
 | `client.stream(prompt, cancel=event, ...)` | Yields `StreamEvent` text/usage deltas and a final done event |
-| `client.list_models(profile=None)` | Returns `ModelInfo` items, including original provider metadata |
+| `client.list_models(profile=None, category=None)` | Returns `ModelInfo` items, including original provider metadata; `category` keeps one kind (see Model types) |
 | `client.test_connection(profile=None)` | Returns `ConnectionResult`; tests model endpoint, not billable generation |
 | `ProviderSettingsPanel(parent, client, on_saved=None)` | Embeddable `ttk.Frame`; host owns layout, theme and event loop |
 | `open_settings(parent, client, on_saved=None)` | Opens a `Toplevel`; no additional root or nested mainloop |
@@ -49,6 +49,28 @@ worker threads and queues, updating widgets only from Tkinter's event loop.
 The package does not alter the host's global Tkinter theme or shortcuts.
 For Qt or other toolkits, use the same core client and write a toolkit wrapper.
 
+
+## Model types
+
+Every `ModelInfo` has a `category`: `chat`, `image` (image generation), `video`
+(video generation), `audio` (speech, transcription, realtime and music), `embedding`
+or `other` (moderation, rerank, legacy completion models). Pick one with
+`client.list_models(category="image")`; `"all"` or `None` keeps everything, and labels
+such as `"Image generation"` work too. AI Settings has a **Model type** list (starts on
+All types), and the playground's top bar and each Model Comparison side have a **Type**
+list (start on Chat / text). The rules live in `api_providers/categories.py`:
+
+1. Provider metadata first. OpenRouter reports each model's output types
+   (`architecture.output_modalities`); a `type` field, a `capabilities` list or an
+   Ollama embedding family (`bert`, `nomic-bert`) is used the same way.
+2. Otherwise words in the model ID: `gpt-image`, `dall-e`, `imagen`, `flux` are image;
+   `sora`, `veo`, `kling`, `wan2` are video; `whisper`, `tts`, `transcribe`, `realtime`
+   are audio; `embed`, `bge`, `e5` are embeddings; `moderation`, `rerank` are other.
+3. Anything else counts as chat.
+
+OpenRouter only lists text models unless asked, so the model list now asks it for every
+output type (`output_modalities=all`) and its image, video, audio and embedding models
+appear too. A model ID typed by hand is never cleared by the filter.
 
 ## Integration playground
 
@@ -77,7 +99,8 @@ Run `launch.bat --demo` on Windows or `python -m api_providers --demo`.
 
 The top bar switches saved profiles and models without opening credential
 settings. Refresh models retrieves the selected profile's available models;
-manual model IDs are also supported. AI Settings edits profiles using the shared
+the Type list beside it shows only one kind of model (it starts on Chat / text,
+because the playground sends chat requests). Manual model IDs are also supported. AI Settings edits profiles using the shared
 panel. Switching providers retains chat history, so previous completed messages
 will be sent to the newly selected provider on the next Send. New Chat resets
 context. Generation snapshots profile/model/settings and disables switching

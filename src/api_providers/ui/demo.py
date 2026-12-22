@@ -11,7 +11,8 @@ from ..client import AIClient
 from ..conversation import Conversation
 from ..types import AIError
 from ..execution import RequestOptions, RequestStats, run_request
-from . import open_settings
+from . import open_settings, category_labels, category_from_label
+from .. import categories
 from . import markdown
 from ..tasks import PRESETS, RequestDraft, load_attachment, validate_attachments, compose_prompt, preset_options
 
@@ -27,7 +28,7 @@ class DemoApp(ttk.Frame):
         self.busy = False
         self.closed = False
         self.after_id = None
-        self.model_cache = {}
+        self.model_cache = {}  # profile name -> fetched ModelInfo list
         self.buttons = []
         self.connection_states = {}
         self.run_started = None
@@ -45,6 +46,8 @@ class DemoApp(ttk.Frame):
         self.attachment_summary = tk.StringVar(self, value="No files attached.")
         self.profile = tk.StringVar(self)
         self.model = tk.StringVar(self)
+        # The playground sends chat requests, so it starts on chat models; any type can be chosen.
+        self.model_category = tk.StringVar(self, value=categories.label("chat"))
         self.status = tk.StringVar(self, value="Select a saved profile and model.")
         self.chat_title = tk.StringVar(self, value="New chat")
         self.connection = tk.StringVar(self, value="Connection not tested")
@@ -66,6 +69,10 @@ class DemoApp(ttk.Frame):
         ttk.Label(toolbar, text="Profile").pack(side="left")
         self.profile_box = ttk.Combobox(toolbar, textvariable=self.profile, state="readonly", width=22)
         self.profile_box.pack(side="left", padx=5)
+        ttk.Label(toolbar, text="Type").pack(side="left")
+        self.category_box = ttk.Combobox(toolbar, textvariable=self.model_category, values=category_labels(),
+                                         state="readonly", width=17)
+        self.category_box.pack(side="left", padx=5)
         ttk.Label(toolbar, text="Model").pack(side="left")
         self.model_box = ttk.Combobox(toolbar, textvariable=self.model, width=30)
         self.model_box.pack(side="left", padx=5, fill="x", expand=True)
@@ -73,6 +80,7 @@ class DemoApp(ttk.Frame):
         self.button(toolbar, "AI Settings", self.settings).pack(side="left", padx=3)
         self.profile_box.bind("<<ComboboxSelected>>", self.profile_changed)
         self.model_box.bind("<<ComboboxSelected>>", self.model_changed)
+        self.category_box.bind("<<ComboboxSelected>>", self.category_changed)
         self.model_box.bind("<FocusOut>", self.model_changed)
 
         self.tabs = ttk.Notebook(self)
@@ -245,7 +253,7 @@ class DemoApp(ttk.Frame):
             if event is not None:
                 prefs = self.client.store.app_preferences(self.client.app_id)
                 self.model.set(prefs.get("model", "") if prefs.get("profile") == self.profile.get() else config.get("model", ""))
-            self.model_box.configure(values=self.model_cache.get(self.profile.get(), []))
+            self.model_box.configure(values=self.model_ids(self.profile.get(), self.model_category.get()))
             self.provider_name.set(config.get("provider", ""))
             self.endpoint.set(config.get("base_url", ""))
             self.connection.set(self.connection_states.get(self.profile.get(), "Connection not tested"))
@@ -254,6 +262,18 @@ class DemoApp(ttk.Frame):
             self.status.set("Profile selected; refresh models or enter a model ID.")
         except Exception as exc:
             self.status.set(str(exc))
+
+    def model_ids(self, profile, category_label):
+        """IDs of the fetched models for a profile that match the chosen model type."""
+        wanted = category_from_label(category_label)
+        return [m.id for m in self.model_cache.get(profile, []) if categories.matches(m.category, wanted)]
+
+    def category_changed(self, event=None):
+        ids = self.model_ids(self.profile.get(), self.model_category.get())
+        self.model_box.configure(values=ids)
+        if self.profile.get() in self.model_cache:
+            self.status.set("Showing %s of %s models (%s)." % (len(ids), len(self.model_cache[self.profile.get()]),
+                                                                self.model_category.get()))
 
     def model_changed(self, event=None):
         if not self.busy and self.profile.get():
@@ -268,6 +288,7 @@ class DemoApp(ttk.Frame):
             button.configure(state="disabled" if value else "normal")
         self.profile_box.configure(state="disabled" if value else "readonly")
         self.model_box.configure(state="disabled" if value else "normal")
+        self.category_box.configure(state="disabled" if value else "readonly")
         if hasattr(self, "preset_box"):
             self.preset_box.configure(state="disabled" if value else "readonly")
         if hasattr(self, "compare_profiles"):
@@ -275,6 +296,8 @@ class DemoApp(ttk.Frame):
                 box.configure(state="disabled" if value else "readonly")
             for box in self.compare_models:
                 box.configure(state="disabled" if value else "normal")
+            for box in self.compare_category_boxes:
+                box.configure(state="disabled" if value else "readonly")
 
     def job(self, work, complete):
         if self.busy:
@@ -296,14 +319,14 @@ class DemoApp(ttk.Frame):
             return
         self.log("Model refresh started.")
         def ready(models):
-            ids = [model.id for model in models]
-            self.model_cache[name] = ids
+            self.model_cache[name] = list(models)
+            ids = self.model_ids(name, self.model_category.get())
             self.model_box.configure(values=ids)
             if not self.model.get() and ids:
                 self.model.set(ids[0])
                 self.model_changed()
-            self.status.set("Found %s models." % len(ids))
-            self.log("Model refresh completed: %s models." % len(ids))
+            self.status.set("Found %s models; showing %s (%s)." % (len(models), len(ids), self.model_category.get()))
+            self.log("Model refresh completed: %s models." % len(models))
         self.job(lambda: self.client.list_models(name), ready)
 
     def test_connection(self):
@@ -585,6 +608,7 @@ class DemoApp(ttk.Frame):
         columns.pack(fill="both", expand=True)
         self.compare_profile_vars, self.compare_model_vars = [], []
         self.compare_profiles, self.compare_models, self.compare_outputs, self.compare_stats_vars = [], [], [], []
+        self.compare_category_vars, self.compare_category_boxes = [], []
         for index, title in enumerate(("Model A", "Model B")):
             panel = ttk.LabelFrame(columns, text=title, padding=6)
             panel.grid(row=0, column=index, sticky="nsew", padx=4)
@@ -595,6 +619,13 @@ class DemoApp(ttk.Frame):
             ttk.Label(panel, text="Saved profile").pack(anchor="w")
             profile_box = ttk.Combobox(panel, textvariable=profile, state="readonly")
             profile_box.pack(fill="x")
+            ttk.Label(panel, text="Model type").pack(anchor="w", pady=(5, 0))
+            category = tk.StringVar(self, value=categories.label("chat"))
+            category_box = ttk.Combobox(panel, textvariable=category, values=category_labels(), state="readonly")
+            category_box.pack(fill="x")
+            category_box.bind("<<ComboboxSelected>>", lambda event, i=index: self.compare_category_changed(i))
+            self.compare_category_vars.append(category)
+            self.compare_category_boxes.append(category_box)
             ttk.Label(panel, text="Model ID").pack(anchor="w", pady=(5, 0))
             model_box = ttk.Combobox(panel, textvariable=model)
             model_box.pack(fill="x")
@@ -619,7 +650,11 @@ class DemoApp(ttk.Frame):
         name = self.compare_profile_vars[index].get()
         profile = self.client.store.list_profiles().get(name, {})
         self.compare_model_vars[index].set(profile.get("model", "") or (self.model.get() if name == self.profile.get() else ""))
-        self.compare_models[index].configure(values=self.model_cache.get(name, []))
+        self.compare_models[index].configure(values=self.model_ids(name, self.compare_category_vars[index].get()))
+
+    def compare_category_changed(self, index):
+        name = self.compare_profile_vars[index].get()
+        self.compare_models[index].configure(values=self.model_ids(name, self.compare_category_vars[index].get()))
 
     def fetch_compare_models(self, index):
         name = self.compare_profile_vars[index].get()
@@ -627,12 +662,13 @@ class DemoApp(ttk.Frame):
             self.status.set("Select a saved comparison profile.")
             return
         def ready(models):
-            ids = [model.id for model in models]
-            self.model_cache[name] = ids
+            self.model_cache[name] = list(models)
+            ids = self.model_ids(name, self.compare_category_vars[index].get())
             self.compare_models[index].configure(values=ids)
             if not self.compare_model_vars[index].get() and ids:
                 self.compare_model_vars[index].set(ids[0])
-            self.status.set("Found %s models for comparison." % len(ids))
+            self.status.set("Found %s models for comparison; showing %s (%s)."
+                            % (len(models), len(ids), self.compare_category_vars[index].get()))
         self.job(lambda: self.client.list_models(name), ready)
 
     def use_chat_prompt(self):

@@ -34,6 +34,17 @@ table_price = pricing.table_price
 input_tokens_upper = pricing.input_tokens_upper
 fit_tokens = pricing.fit_tokens
 
+
+def load_categories():
+    """The vendored model-category rules (cli/categories.py, a copy of the package's), loaded on first use."""
+    path = Path(__file__).resolve().with_name("categories.py")
+    if not path.is_file():
+        raise AipError("categories.py is missing next to aip.py; copy it from the repo's cli/ folder.")
+    spec = importlib.util.spec_from_file_location("aip_categories", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 try:
     import fcntl
 except ImportError:  # non-POSIX: locking degrades to a no-op
@@ -131,6 +142,12 @@ def validate_base_url(url, label="base URL"):
 
 
 is_local = pricing.is_local
+
+
+def is_openrouter(base_url):
+    """True for OpenRouter's own API host, whatever the provider is called."""
+    host = (urlparse(base_url).hostname or "").lower()
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
 def is_loopback_host(host):
@@ -341,7 +358,9 @@ class Prov:
         if self.kind == "ollama":
             d = self.call("GET", "/tags")
             return [{"id": m["name"], "raw": m} for m in d.get("models") or [] if isinstance(m, dict) and isinstance(m.get("name"), str)]
-        out, params, seen = [], "", set()
+        out, seen = [], set()
+        # OpenRouter lists only text-output models unless asked for every output type.
+        params = "?output_modalities=all" if is_openrouter(self.base) else ""
         for _ in range(200):
             d = self.call("GET", "/models" + params)
             data = d.get("data")
@@ -769,8 +788,17 @@ def cmd_providers(a):
 
 
 def cmd_models(a):
+    cats = load_categories()
+    try:
+        wanted = cats.parse_category(a.category)
+    except ValueError as e:
+        raise AipError(str(e))
     pv = Prov(find_provider(load_defs(), a.provider), a.timeout)
     ms = pv.models()
+    for m in ms:
+        m["category"] = cats.model_category(m["id"], m["raw"])
+    if wanted != cats.ALL:
+        ms = [m for m in ms if m["category"] == wanted]
     if a.filter:
         f = a.filter.lower()
         ms = [m for m in ms if f in (m["id"] + " " + str(m["raw"].get("name", ""))).lower()]
@@ -784,16 +812,21 @@ def cmd_models(a):
         else:
             print("aip: note: --sort-price only works for OpenRouter; list not sorted", file=sys.stderr)
     if a.json:
-        print(clean(json.dumps([m["raw"] for m in ms], indent=1), keep_newlines=False)); return 0
-    print("%d models%s" % (len(ms), " matching %r" % a.filter if a.filter else ""))
+        # Provider records as returned; "aip_category" is added so scripts can filter without re-deciding.
+        rows = [dict(m["raw"], aip_category=m["category"]) for m in ms]
+        print(clean(json.dumps(rows, indent=1), keep_newlines=False)); return 0
+    what = []
+    if wanted != cats.ALL: what.append(cats.label(wanted).lower())
+    if a.filter: what.append("matching %r" % a.filter)
+    print("%d models%s" % (len(ms), (" (" + ", ".join(what) + ")") if what else ""))
     for m in ms[:a.limit]:
         r = m["raw"]
         if pv.name == "OpenRouter":
             pr = r.get("pricing") or {}
-            print("%-50s ctx=%-8s in=%s out=%s /M" % (clean(m["id"]), clean(r.get("context_length", "?")),
+            print("%-50s %-9s ctx=%-8s in=%s out=%s /M" % (clean(m["id"]), m["category"], clean(r.get("context_length", "?")),
                   fmt_price(per_m(pr.get("prompt"))), fmt_price(per_m(pr.get("completion")))))
         else:
-            print("%-50s %s" % (clean(m["id"]), clean(r.get("display_name") or r.get("context_length") or "")))
+            print("%-50s %-9s %s" % (clean(m["id"]), m["category"], clean(r.get("display_name") or r.get("context_length") or "")))
     if len(ms) > a.limit: print("... %d more (use --filter or --limit)" % (len(ms) - a.limit))
     return 0
 
@@ -1158,6 +1191,8 @@ def build_parser():
     sp.add_parser("providers", allow_abbrev=False, help="list providers and whether key env vars are set").set_defaults(f=cmd_providers)
     m = sp.add_parser("models", parents=[common], allow_abbrev=False, help="list live models"); m.set_defaults(f=cmd_models)
     m.add_argument("provider"); m.add_argument("--filter"); m.add_argument("--limit", type=pos_int, default=50)
+    m.add_argument("--category", "--type", dest="category", default="all",
+                   help="only this kind: all (default), chat, image, video, audio, embedding or other")
     m.add_argument("--sort-price", action="store_true", help="OpenRouter: cheapest output price first, variable-price last")
     m.add_argument("--json", action="store_true")
     c = sp.add_parser("chat", parents=[common], allow_abbrev=False, help="send a prompt (cost-estimated and logged)"); c.set_defaults(f=cmd_chat)
