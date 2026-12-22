@@ -1082,7 +1082,10 @@ def cmd_refresh(a):
         return r.stdout.strip()
 
     def move_aside(kind):
-        dest = parent / ("%s.old-%s-%09d-%s-%d" % (CLONE.name, time.strftime("%Y%m%d-%H%M%S"), int(time.time() * 1e9) % 10**9, kind, os.getpid()))
+        # One clock read for both parts: two reads can straddle a second and make a newer copy sort as older.
+        now = time.time_ns()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now // 10**9))
+        dest = parent / ("%s.old-%s-%09d-%s-%d" % (CLONE.name, stamp, now % 10**9, kind, os.getpid()))
         os.replace(str(CLONE), str(dest))
         olds = sorted(p for p in parent.glob(CLONE.name + ".old-*") if p.is_dir())   # timestamp comes first, so name order = age
         for p in olds[:-2]:
