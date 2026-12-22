@@ -31,7 +31,8 @@ Public API:
 | `AIClient(app_id, store=None, timeout=60, session=None)` | Per-app client; optional injected store and HTTP session |
 | `client.generate(prompt, system="", ...)` | Returns `AIResponse` with text, provider, model, usage and finish reason |
 | `client.stream(prompt, cancel=event, ...)` | Yields `StreamEvent` text/usage deltas and a final done event |
-| `client.list_models(profile=None, category=None)` | Returns `ModelInfo` items, including original provider metadata; `category` keeps one kind (see Model types) |
+| `client.list_models(profile=None, category=None, *, capabilities=None, search=None, sort=None, max_input_price=None, max_output_price=None, max_image_price=None)` | Returns `ModelInfo` items, including original provider metadata, filtered and sorted (see Model types) |
+| `client.filter_models(models, profile=None, **same filters, report=None)` | Filters and sorts a list already fetched, with no request |
 | `client.test_connection(profile=None)` | Returns `ConnectionResult`; tests model endpoint, not billable generation |
 | `ProviderSettingsPanel(parent, client, on_saved=None)` | Embeddable `ttk.Frame`; host owns layout, theme and event loop |
 | `open_settings(parent, client, on_saved=None)` | Opens a `Toplevel`; no additional root or nested mainloop |
@@ -52,25 +53,77 @@ For Qt or other toolkits, use the same core client and write a toolkit wrapper.
 
 ## Model types
 
-Every `ModelInfo` has a `category`: `chat`, `image` (image generation), `video`
-(video generation), `audio` (speech, transcription, realtime and music), `embedding`
-or `other` (moderation, rerank, legacy completion models). Pick one with
-`client.list_models(category="image")`; `"all"` or `None` keeps everything, and labels
-such as `"Image generation"` work too. AI Settings has a **Model type** list (starts on
-All types), and the playground's top bar and each Model Comparison side have a **Type**
-list (start on Chat / text). The rules live in `api_providers/categories.py`:
+Every `ModelInfo` has `types`, its main type first, and `category`, the main type alone:
 
-1. Provider metadata first. OpenRouter reports each model's output types
-   (`architecture.output_modalities`); a `type` field, a `capabilities` list or an
-   Ollama embedding family (`bert`, `nomic-bert`) is used the same way.
-2. Otherwise words in the model ID: `gpt-image`, `dall-e`, `imagen`, `flux` are image;
-   `sora`, `veo`, `kling`, `wan2` are video; `whisper`, `tts`, `transcribe`, `realtime`
-   are audio; `embed`, `bge`, `e5` are embeddings; `moderation`, `rerank` are other.
-3. Anything else counts as chat.
+| Type | Meaning |
+|---|---|
+| `chat` | Text in, text out |
+| `vision` | A chat model that also reads images (always listed with `chat`) |
+| `image`, `video` | Image or video generation |
+| `tts`, `stt` | Text to speech, speech to text |
+| `music` | Music generation |
+| `embedding`, `rerank`, `moderation` | Embeddings, rerankers, safety classifiers |
+| `other` | Anything else (legacy completion models, unknown outputs) |
 
-OpenRouter only lists text models unless asked, so the model list now asks it for every
-output type (`output_modalities=all`) and its image, video, audio and embedding models
-appear too. A model ID typed by hand is never cleared by the filter.
+A model can have several types: an OpenRouter model that answers in text and pictures is
+`("image", "chat", "vision")` and shows under Image generation, Chat / text and Vision.
+`"audio"` still works as a filter and means `tts`, `stt` or `music`. Pick one with
+`client.list_models(category="image")`; `"all"` or `None` keeps everything, and labels such as
+`"Image generation"` work too. The rules live in `api_providers/categories.py`:
+
+1. Provider metadata first: OpenRouter's input and output modalities, a `type` field, an
+   Ollama `capabilities` list or a Mistral `capabilities` dict, or an Ollama embedding family.
+2. Otherwise words in the model ID: `gpt-image`, `dall-e`, `flux` are image; `sora`, `veo`
+   are video; `whisper`, `transcribe` are speech to text; `tts`, `kokoro` are text to speech;
+   `realtime` and `audio` are both; `lyria`, `musicgen` are music; `embed`, `bge` are
+   embeddings; `rerank` is rerank; `moderation`, `llama-guard` are moderation.
+3. Anything else counts as chat. Vision comes from input metadata, else from well-known
+   names (`gpt-4o`, `gpt-4.1`, `gpt-5`, `claude`, `gemini`, `llava`, `-vl`, `pixtral`).
+
+### Capability tags, search, sort and price caps
+
+`ModelInfo.capabilities` gives `tools`, `json` (JSON mode / structured output), `reasoning`,
+`vision` (image input) and `long_context` (a context window of 100,000 tokens or more), each
+`True`, `False` or `None`. `None` means the provider gave no data:
+
+| Tag | Where it comes from |
+|---|---|
+| tools, json, reasoning | OpenRouter `supported_parameters`; Ollama `capabilities` (tools, thinking); Mistral `function_calling` |
+| reasoning (fallback) | Well-known names: `o1`, `o3`, `o4`, `gpt-5`, `r1`, `qwq`, `thinking` |
+| vision | Same as the vision type |
+| long_context | `context_length`, `context_window`, `max_context_length` or `max_input_tokens` |
+
+`ModelInfo.prices` gives `input` and `output` in dollars per million tokens and `image` in
+dollars per generated image (OpenRouter `pricing`, OpenRouter `image_output`, or Together-style
+per-million prices). For other providers the approximate price table in `pricing.py` fills
+token prices it knows; Ollama on this computer counts as free. `context_length` and `created`
+(publish date; for Ollama the date the model was pulled) are there too.
+
+```python
+client.list_models(category="chat", capabilities=["tools", "json"], search="gpt mini",
+                   sort="price", max_output_price=2.0)
+```
+
+* `search`: every word must appear in the model ID or name (any case).
+* `sort`: `default` (provider order), `name`, `price` (cheapest output first), `context`
+  (largest first) or `newest`. Models without the value go last.
+* `max_input_price` / `max_output_price`: dollars per million tokens; `max_image_price`:
+  dollars per image.
+
+**When a provider gives no data**, a model is hidden while you filter on that tag or price
+(it can't be confirmed), and kept when the filter is off. OpenAI, Anthropic and Gemini list
+almost no capability or price data, so a Tools or price filter on them shows few models; the
+status line says how many were hidden for missing data. Bad filter values raise `AIError`
+before anything is sent.
+
+AI Settings has a **Model type** list (starts on All types) and a **Filters** block: tick
+boxes for the tags, **Search** (the list narrows as you type), **Sort**, **Max $/M out** and
+**Max $/image**. The playground shows the same filter bar under its top bar; it applies to
+the top picker and both Model Comparison sides, and each keeps its own **Type** list (start
+on Chat / text). A model ID typed by hand is never cleared by the filters.
+
+OpenRouter only lists text models unless asked, so the model list asks it for every output
+type (`output_modalities=all`).
 
 ## Integration playground
 

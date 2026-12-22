@@ -8,7 +8,9 @@ Provider list, base URLs and protocols are vendored from Kevin's repo https://gi
     python3 /home/box/shared/ai-providers/aip.py providers
     python3 /home/box/shared/ai-providers/aip.py models openrouter --filter deepseek --limit 20
     python3 /home/box/shared/ai-providers/aip.py models openrouter --sort-price --limit 15
-    python3 /home/box/shared/ai-providers/aip.py models openai --category image   # chat, image, video, audio, embedding, other
+    python3 /home/box/shared/ai-providers/aip.py models openai --category image   # chat, vision, image, video, audio, tts, stt, music, embedding, rerank, moderation, other
+    python3 /home/box/shared/ai-providers/aip.py models openrouter --cap tools,json --max-price 2 --sort price
+    python3 /home/box/shared/ai-providers/aip.py models openrouter --search "gemini flash" --sort newest
     python3 /home/box/shared/ai-providers/aip.py chat openrouter deepseek/deepseek-v4.1-flash-1017 "Summarize: ..." --max-tokens 200 --bot kody
     python3 /home/box/shared/ai-providers/aip.py spend [--days 7] [--live] [--json]
     python3 /home/box/shared/ai-providers/aip.py refresh     # re-pull the repo and rebuild providers.json

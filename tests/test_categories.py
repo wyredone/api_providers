@@ -31,8 +31,8 @@ def openrouter(outputs=None, modality=None, model_id="vendor/model"):
 class DecideCategoryTests(unittest.TestCase):
     def test_openrouter_output_modalities(self):
         cases = [(["text"], "chat"), (["image"], "image"), (["image", "text"], "image"), (["video"], "video"),
-                 (["embeddings"], "embedding"), (["speech"], "audio"), (["transcription"], "audio"),
-                 (["text", "audio"], "audio"), (["rerank"], "other"), (["decisions"], "other"),
+                 (["embeddings"], "embedding"), (["speech"], "tts"), (["transcription"], "stt"),
+                 (["text", "audio"], "tts"), (["rerank"], "rerank"), (["decisions"], "moderation"),
                  (["something-new"], "other")]
         for outputs, expected in cases:
             with self.subTest(outputs=outputs):
@@ -51,7 +51,7 @@ class DecideCategoryTests(unittest.TestCase):
     def test_type_field_capabilities_and_ollama_family(self):
         self.assertEqual(model_category("m", {"type": "image"}), "image")
         self.assertEqual(model_category("m", {"type": "Embeddings"}), "embedding")
-        self.assertEqual(model_category("m", {"type": "transcribe"}), "audio")
+        self.assertEqual(model_category("m", {"type": "transcribe"}), "stt")
         self.assertEqual(model_category("claude-x", {"type": "model"}), "chat")  # Anthropic's type says nothing
         self.assertEqual(model_category("m", {"capabilities": ["embedding"]}), "embedding")
         self.assertEqual(model_category("m", {"capabilities": ["completion", "vision"]}), "chat")
@@ -66,11 +66,12 @@ class DecideCategoryTests(unittest.TestCase):
             "image": ["gpt-image-1", "dall-e-3", "models/imagen-4.0-generate-001", "models/gemini-2.5-flash-image",
                       "x/flux2-klein", "x/z-image-turbo", "stable-diffusion-xl", "models/gemini-2.0-flash-preview-image-generation"],
             "video": ["sora-2", "models/veo-3.0-generate-001", "wan2.1-t2v", "kling-v2"],
-            "audio": ["whisper-1", "tts-1-hd", "gpt-4o-mini-tts", "gpt-4o-transcribe", "gpt-realtime",
-                      "gpt-4o-audio-preview", "models/gemini-2.5-flash-preview-tts"],
+            "stt": ["whisper-1", "gpt-4o-transcribe"],
+            "tts": ["tts-1-hd", "gpt-4o-mini-tts", "models/gemini-2.5-flash-preview-tts", "gpt-realtime",
+                    "gpt-4o-audio-preview"],
             "embedding": ["text-embedding-3-small", "models/gemini-embedding-001", "nomic-embed-text:latest",
                           "embeddinggemma", "bge-m3", "multilingual-e5-large"],
-            "other": ["omni-moderation-latest", "davinci-002", "rerank-v3.5"],
+            "moderation": ["omni-moderation-latest"], "rerank": ["rerank-v3.5"], "other": ["davinci-002"],
         }
         for expected, ids in cases.items():
             for model_id in ids:
@@ -89,7 +90,9 @@ class DecideCategoryTests(unittest.TestCase):
         self.assertEqual(parse_category("Image generation"), "image")
         self.assertEqual(parse_category(" VIDEO "), "video")
         self.assertEqual(parse_category("embeddings"), "embedding")
-        self.assertEqual(parse_category("tts"), "audio")
+        self.assertEqual(parse_category("tts"), "tts")
+        self.assertEqual(parse_category("speech"), "audio")
+        self.assertEqual(parse_category("Speech to text"), "stt")
         self.assertEqual(parse_category("text"), "chat")
         for bad in ("pictures", 3):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -97,9 +100,10 @@ class DecideCategoryTests(unittest.TestCase):
 
     def test_labels_counts_and_matches(self):
         self.assertEqual([categories.label(c) for c in categories.CATEGORIES],
-                         ["Chat / text", "Image generation", "Video generation", "Audio / speech", "Embeddings", "Other"])
-        self.assertEqual(categories.counts(["chat", "image", "chat", "weird"]),
-                         {"chat": 2, "image": 1, "video": 0, "audio": 0, "embedding": 0, "other": 1})
+                         ["Chat / text", "Vision (image input)", "Image generation", "Video generation", "Text to speech",
+                          "Speech to text", "Music", "Embeddings", "Rerank", "Moderation", "Other"])
+        tally = categories.counts(["chat", "image", "chat", "weird"])
+        self.assertEqual((tally["chat"], tally["image"], tally["other"], sum(tally.values())), (2, 1, 1, 4))
         self.assertTrue(categories.matches("image", "all"))
         self.assertTrue(categories.matches("image", "Image generation"))
         self.assertFalse(categories.matches("chat", "image"))
@@ -157,6 +161,14 @@ class ClientFilterTests(unittest.TestCase):
         self.assertFalse(is_openrouter("http://localhost:8080/v1"))
 
 
+def plain_client():
+    """A real client over an empty store: filter_models needs no profile or network."""
+    temp = tempfile.TemporaryDirectory()
+    client = AIClient("test", SettingsStore(Path(temp.name) / "s.json", Secrets()))
+    client._temp = temp
+    return client
+
+
 MODELS = [ModelInfo("gpt-4o"), ModelInfo("gpt-image-1"), ModelInfo("dall-e-3"), ModelInfo("sora-2"),
           ModelInfo("text-embedding-3-small")]
 
@@ -164,9 +176,12 @@ MODELS = [ModelInfo("gpt-4o"), ModelInfo("gpt-image-1"), ModelInfo("dall-e-3"), 
 class SettingsPanelFilterTests(unittest.TestCase):
     def panel(self, label):
         from api_providers.ui import ProviderSettingsPanel
-        panel = SimpleNamespace(models=[], model_box=Mock(), status=Mock(), category=Mock())
+        panel = SimpleNamespace(models=[], model_box=Mock(), status=Mock(), category=Mock(), profile=Mock(),
+                                client=plain_client(), filters=SimpleNamespace(options=lambda: {}))
         panel.category.get.return_value = label
+        panel.profile.get.return_value = ""
         panel.filter_models = lambda event=None: ProviderSettingsPanel.filter_models(panel, event)
+        panel.filter_text = lambda: ProviderSettingsPanel.filter_text(panel)
         return ProviderSettingsPanel, panel
 
     def test_fetched_models_are_filtered_by_type(self):
@@ -186,7 +201,8 @@ class SettingsPanelFilterTests(unittest.TestCase):
     def test_choices(self):
         from api_providers.ui import category_from_label, category_labels
         self.assertEqual(category_labels()[0], "All types")
-        self.assertEqual(len(category_labels()), 7)
+        self.assertEqual(len(category_labels()), 13)
+        self.assertIn("Audio (any)", category_labels())
         self.assertEqual(category_from_label("Embeddings"), "embedding")
         self.assertEqual(category_from_label("nonsense"), "all")
 
@@ -196,10 +212,12 @@ class PlaygroundFilterTests(unittest.TestCase):
         from api_providers.ui.demo import DemoApp
         app = SimpleNamespace(model_cache={"shared": MODELS}, model_box=Mock(), status=Mock(), profile=Mock(),
                               model_category=Mock(), compare_profile_vars=[Mock()], compare_category_vars=[Mock()],
-                              compare_models=[Mock()])
+                              compare_models=[Mock()], client=plain_client(),
+                              filters=SimpleNamespace(options=lambda: {}))
         app.profile.get.return_value = "shared"
         app.compare_profile_vars[0].get.return_value = "shared"
         app.model_ids = lambda profile, label: DemoApp.model_ids(app, profile, label)
+        app.filter_text = lambda label: DemoApp.filter_text(app, label)
         return DemoApp, app
 
     def test_model_ids_by_type(self):
@@ -225,7 +243,7 @@ class PlaygroundFilterTests(unittest.TestCase):
         app.model.get.return_value = ""
         app.model_category.get.return_value = "Image generation"
         app.model_changed, app.log = Mock(), Mock()
-        app.client = SimpleNamespace(list_models=Mock(return_value=MODELS))
+        app.client.list_models = Mock(return_value=MODELS)
         app.job = lambda work, ready: ready(work())
         cls.fetch_models(app)
         self.assertEqual(len(app.model_cache["shared"]), 5)
@@ -275,7 +293,9 @@ class CliCategoryTests(Base):
     def test_type_alias_and_json(self):
         rc, out, err = self.models("--type", "video", "--json")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(json.loads(out), [{"id": "sora-2", "aip_category": "video"}])
+        row, = json.loads(out)
+        self.assertEqual((row["id"], row["aip_category"], row["aip_types"]), ("sora-2", "video", ["video"]))
+        self.assertEqual(row["aip_price"], {"input": None, "output": None, "image": None})
 
     def test_unknown_category_is_one_line_error(self):
         rc, out, err = self.models("--category", "pictures")

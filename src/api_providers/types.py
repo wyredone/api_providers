@@ -1,7 +1,7 @@
 """Toolkit-independent public data types."""
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
-from .categories import model_category
+from typing import Any, Dict, Optional, Tuple
+from . import categories as _categories
 
 
 class AIError(Exception):
@@ -20,8 +20,34 @@ class ModelInfo:
 
     @property
     def category(self) -> str:
-        """chat, image, video, audio, embedding or other; see api_providers.categories."""
-        return model_category(self.id, self.metadata)
+        """Main type: chat, image, video, tts, stt, music, embedding, rerank, moderation or other;
+        see api_providers.categories."""
+        return _categories.model_category(self.id, self.metadata)
+
+    @property
+    def types(self) -> Tuple[str, ...]:
+        """Every type of this model, main type first (for example ("chat", "vision"))."""
+        return _categories.model_types(self.id, self.metadata)
+
+    @property
+    def capabilities(self) -> Dict[str, Optional[bool]]:
+        """tools, json, reasoning, vision, long_context: True, False or None when the provider gave no data."""
+        return _categories.capabilities(self.id, self.metadata)
+
+    @property
+    def prices(self) -> Dict[str, Optional[float]]:
+        """Provider prices: input/output dollars per million tokens, image dollars per image; None when not given."""
+        return _categories.prices(self.metadata)
+
+    @property
+    def context_length(self) -> Optional[int]:
+        """Context window in tokens when the provider lists it."""
+        return _categories.context_length(self.metadata)
+
+    @property
+    def created(self) -> Optional[float]:
+        """Unix time the model was published (Ollama: pulled) when the provider lists it."""
+        return _categories.created(self.metadata)
 
 
 @dataclass(frozen=True)

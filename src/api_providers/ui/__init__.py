@@ -32,11 +32,14 @@ class ProviderSettingsPanel(ttk.Frame):
         self.key_entry.configure(show="*")
         self.category_box = self._row(4, "Model type", self.category, combo=True, values=category_labels())
         self.category_box.configure(state="readonly")
-        self.model_box = self._row(5, "Model for this app", self.model, combo=True)
+        self.filters = ModelFilters(self, self.filters_changed)
+        ttk.Label(self, text="Filters").grid(row=5, column=0, sticky="nw", padx=5, pady=5)
+        self.filters.build(self).grid(row=5, column=1, sticky="ew", padx=5, pady=5)
+        self.model_box = self._row(6, "Model for this app", self.model, combo=True)
         ttk.Label(self, text="Leave the key blank to keep a saved credential. Local servers may need no key.",
-                  wraplength=500).grid(row=6, column=0, columnspan=2, sticky="w", pady=5)
+                  wraplength=500).grid(row=7, column=0, columnspan=2, sticky="w", pady=5)
         buttons = ttk.Frame(self)
-        buttons.grid(row=7, column=0, columnspan=2, sticky="ew", pady=8)
+        buttons.grid(row=8, column=0, columnspan=2, sticky="ew", pady=8)
         self.actions = []
         for label, action in (("Save", self.save), ("Fetch models", self.fetch_models),
                               ("Test", self.test), ("Import", self.import_settings),
@@ -45,11 +48,11 @@ class ProviderSettingsPanel(ttk.Frame):
             button = ttk.Button(buttons, text=label, command=action)
             button.pack(side="left", padx=2)
             self.actions.append(button)
-        ttk.Label(self, textvariable=self.status, wraplength=560).grid(row=8, column=0, columnspan=2, sticky="w")
+        ttk.Label(self, textvariable=self.status, wraplength=560).grid(row=9, column=0, columnspan=2, sticky="w")
         self.columnconfigure(1, weight=1)
         self.profile_box.bind("<<ComboboxSelected>>", self.load)
         self.provider_box.bind("<<ComboboxSelected>>", self.change_provider)
-        self.category_box.bind("<<ComboboxSelected>>", self.filter_models)
+        self.category_box.bind("<<ComboboxSelected>>", self.filters_changed)
         self.refresh()
         self.after_id = self.after(50, self.poll)
         self.bind("<Destroy>", self.destroyed, add=True)
@@ -160,21 +163,35 @@ class ProviderSettingsPanel(ttk.Frame):
         self.filter_models()
 
     def filter_models(self, event=None):
-        """Show only the fetched models of the chosen type; a typed model ID is never cleared."""
+        """Show only the fetched models that pass the type and filters; a typed model ID is never cleared."""
         wanted = category_from_label(self.category.get())
-        ids = [m.id for m in self.models if categories.matches(m.category, wanted)]
+        self.report = {}
+        shown = self.client.filter_models(self.models, self.profile.get().strip() or None, category=wanted,
+                                          report=self.report, **self.filters.options())
+        ids = [m.id for m in shown]
         self.model_box.configure(values=ids)
         return ids
+
+    def filters_changed(self, event=None):
+        ids = self.filter_models()
+        if self.models:
+            self.status.set("Showing %s of %s models (%s).%s" % (len(ids), len(self.models), self.filter_text(),
+                                                                no_data_note(self.report)))
+
+    def filter_text(self):
+        """Short description of the active type and filters for status lines."""
+        return describe_filters(self.category.get(), self.filters.options())
 
     def models_ready(self, models):
         self.models = list(models)
         shown = self.filter_models()
         wanted = category_from_label(self.category.get())
-        if wanted == categories.ALL:
+        options = self.filters.options()
+        if wanted == categories.ALL and not active_filters(options):
             self.status.set("Found %s models. Select one and save." % len(self.models))
         else:
-            self.status.set("Found %s models; showing %s (%s). Select one and save."
-                            % (len(self.models), len(shown), categories.label(wanted)))
+            self.status.set("Found %s models; showing %s (%s). Select one and save.%s"
+                            % (len(self.models), len(shown), self.filter_text(), no_data_note(self.report)))
 
     def test(self):
         if self.save():
@@ -234,8 +251,99 @@ class ProviderSettingsPanel(ttk.Frame):
 
 
 def category_labels():
-    """Combobox choices: "All types" then one label per category."""
-    return [categories.label(c) for c in (categories.ALL,) + categories.CATEGORIES]
+    """Combobox choices: "All types", every type, and "Audio (any)" next to the audio types."""
+    return [categories.label(c) for c in categories.FILTERS]
+
+
+def sort_labels():
+    return [categories.SORT_LABELS[s] for s in categories.SORTS]
+
+
+def filter_options(caps, search="", sort_label="", max_price="", max_image=""):
+    """Keyword filters for AIClient.filter_models from widget values. A price box that is not a
+    number, or an unknown sort, is ignored rather than raising."""
+    def price(text):
+        try:
+            return categories.parse_price(text)
+        except ValueError:
+            return None
+    try:
+        sort = categories.parse_sort(sort_label)
+    except ValueError:
+        sort = "default"
+    return {"capabilities": [t for t in categories.CAPABILITIES if caps.get(t)],
+            "search": (search or "").strip() or None, "sort": sort,
+            "max_output_price": price(max_price), "max_image_price": price(max_image)}
+
+
+def active_filters(options):
+    """True when any filter other than the type is set (sorting alone does not count)."""
+    return bool(options.get("capabilities") or options.get("search") or options.get("max_output_price") is not None
+                or options.get("max_image_price") is not None)
+
+
+def describe_filters(category_label, options):
+    """For example "Chat / text, needs Tools + JSON mode, matching 'gpt', output <= $2/M"."""
+    parts = [category_label or categories.label(categories.ALL)]
+    if options.get("capabilities"):
+        parts.append("needs " + " + ".join(categories.CAPABILITY_LABELS[t] for t in options["capabilities"]))
+    if options.get("search"):
+        parts.append("matching %r" % options["search"])
+    if options.get("max_output_price") is not None:
+        parts.append("output <= $%g/M" % options["max_output_price"])
+    if options.get("max_image_price") is not None:
+        parts.append("<= $%g/image" % options["max_image_price"])
+    return ", ".join(parts)
+
+
+def no_data_note(report):
+    """" N more have no data ..." when models were hidden only because a value was unknown."""
+    count = (report or {}).get("no_data", 0)
+    if not count:
+        return ""
+    return " %s more hidden: the provider gives no data for a chosen capability or price." % count
+
+
+class ModelFilters:
+    """Capability tags, search, sort and price caps shared by model pickers. Every change calls on_change."""
+    def __init__(self, master, on_change=None):
+        self.caps = {tag: tk.BooleanVar(master, value=False) for tag in categories.CAPABILITIES}
+        self.search = tk.StringVar(master)
+        self.sort = tk.StringVar(master, value=categories.SORT_LABELS["default"])
+        self.max_price = tk.StringVar(master)
+        self.max_image = tk.StringVar(master)
+        self.on_change = on_change
+        for var in list(self.caps.values()) + [self.search, self.sort, self.max_price, self.max_image]:
+            var.trace_add("write", self._changed)
+
+    def _changed(self, *args):
+        if self.on_change:
+            self.on_change()
+
+    def build(self, parent):
+        """Two rows of controls in a frame the caller places."""
+        frame = ttk.Frame(parent)
+        tags = ttk.Frame(frame)
+        tags.pack(fill="x")
+        ttk.Label(tags, text="Needs").pack(side="left")
+        for tag in categories.CAPABILITIES:
+            ttk.Checkbutton(tags, text=categories.CAPABILITY_LABELS[tag], variable=self.caps[tag]).pack(side="left", padx=3)
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Label(row, text="Search").pack(side="left")
+        self.search_entry = ttk.Entry(row, textvariable=self.search, width=18)
+        self.search_entry.pack(side="left", padx=(3, 8))
+        ttk.Label(row, text="Sort").pack(side="left")
+        ttk.Combobox(row, textvariable=self.sort, values=sort_labels(), state="readonly", width=21).pack(side="left", padx=(3, 8))
+        ttk.Label(row, text="Max $/M out").pack(side="left")
+        ttk.Entry(row, textvariable=self.max_price, width=7).pack(side="left", padx=(3, 8))
+        ttk.Label(row, text="Max $/image").pack(side="left")
+        ttk.Entry(row, textvariable=self.max_image, width=7).pack(side="left", padx=3)
+        return frame
+
+    def options(self):
+        return filter_options({tag: var.get() for tag, var in self.caps.items()}, self.search.get(),
+                              self.sort.get(), self.max_price.get(), self.max_image.get())
 
 
 def category_from_label(text):
