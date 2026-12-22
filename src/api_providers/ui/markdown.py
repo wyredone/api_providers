@@ -62,7 +62,8 @@ def code_blocks(text):
 
 
 def configure(widget):
-    base = font.nametofont("TkDefaultFont", root=widget)
+    # Same as nametofont(..., root=widget), which Python 3.9 does not accept.
+    base = font.Font(root=widget, name="TkDefaultFont", exists=True)
     bold = base.copy(); bold.configure(weight="bold")
     italic = base.copy(); italic.configure(slant="italic")
     heading = base.copy(); heading.configure(weight="bold", size=base.cget("size") + 2)
